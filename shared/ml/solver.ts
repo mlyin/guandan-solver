@@ -174,6 +174,17 @@ function mulberry32(seed: number): () => number {
   };
 }
 
+function partitionBombPower(part: HandPartition): number {
+  let power = 0;
+  for (const g of part.groups) {
+    if (g.bombTier > 0) {
+      // Tier 1 (4-bomb)=1.0, Tier 2 (5-bomb)=1.575, Tier 3 (Straight Flush)=2.15, Tier 4 (6-bomb)=2.725...
+      power += 1.0 + 0.575 * (g.bombTier - 1);
+    }
+  }
+  return power;
+}
+
 /**
  * Guan Dan Grandmaster Tactical Adjustment (aligned with Pagat.com Strategy principles):
  * Prevents early-game bomb waste, early Joker overkill, and partner bombing while
@@ -276,10 +287,11 @@ function grandmasterTacticalAdjustment(
         adj += 0.75;
       }
     } else if (lastCombo && lastCombo.bombTier === 0) {
-      // Following an ordinary play: avoid burning Jokers/Level cards on low/mid singles early
-      if (myCnt >= 14 && minOpp >= 12 && action.type === 'SINGLE') {
-        if (action.primaryRank === 16 && lastCombo.primaryRank <= 12) adj -= 0.55;
-        else if (action.primaryRank === 15 && lastCombo.primaryRank <= 11) adj -= 0.35;
+      // Following an ordinary play: avoid burning Jokers on genuinely low singles in the opening phase.
+      // Never penalize playing a standalone Joker over a Q/K/A/2 or when <= 6 turns remain!
+      if (myCnt >= 18 && before.turns >= 7 && minOpp >= 16 && action.type === 'SINGLE') {
+        if (action.primaryRank === 16 && lastCombo.primaryRank <= 10) adj -= 0.5;
+        else if (action.primaryRank === 15 && lastCombo.primaryRank <= 9) adj -= 0.35;
       }
       if (myCnt >= 14 && wildsUsed > 0 && action.cards.length <= 2) {
         adj -= 0.5 * wildsUsed;
@@ -292,9 +304,13 @@ function grandmasterTacticalAdjustment(
     adj += 0.6;
   }
 
-  // Penalize breaking an existing natural bomb into an ordinary play early/midgame
-  if (!isBomb && minOpp >= 7 && after.bombs < before.bombs) {
-    adj -= 0.85 * (before.bombs - after.bombs);
+  // Penalize breaking OR downgrading an existing bomb (e.g. Straight Flush -> 4-Bomb) early/midgame
+  if (!isBomb && minOpp >= 7) {
+    const beforePower = partitionBombPower(before);
+    const afterPower = partitionBombPower(after);
+    if (afterPower < beforePower - 0.05) {
+      adj -= 0.9 * (beforePower - afterPower);
+    }
   }
 
   return adj;
@@ -829,30 +845,26 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
 
       if (rolledCount > 0) {
         meanRolloutGain /= rolledCount;
-        const advWeight = 0.30 * (rollouts / (rollouts + 10));
+        const advWeight = 0.32 * (rollouts / (rollouts + 10));
 
         for (let i = 0; i < k; i++) {
           const item = evaluated[i];
           const stats = item.rawRolloutStats;
           if (!stats) continue;
 
-          // Variance-canceled CRN relative advantage (bounded so sampling noise never hijacks strategy!)
+          // Unified variance-canceled CRN score so rank order, displayed lv, and displayed % W stay strictly monotonic
           const crnAdv = clamp((stats.expectedLevelGain - meanRolloutGain) * advWeight, -0.45, 0.45);
-          item.qValue = clamp(item.priorScore + crnAdv, -4, 4);
+          const unifiedGain = clamp(item.priorScore + crnAdv, -4, 4);
+          item.qValue = unifiedGain;
+          item.expectedLevelGain = unifiedGain;
 
-          const rolloutWeight = Math.min(0.40, rollouts / (rollouts + 18));
-          item.expectedLevelGain = clamp(
-            (1 - rolloutWeight) * item.priorScore + rolloutWeight * stats.expectedLevelGain,
-            -4,
-            4
-          );
-          const calW = calibratedWinProbFromQ(item.expectedLevelGain);
-          const calSp = calibratedWinSplit(calW, item.expectedLevelGain);
+          const calW = calibratedWinProbFromQ(unifiedGain);
+          const calSp = calibratedWinSplit(calW, unifiedGain);
+          item.rolloutWinProb = calW;
 
-          item.rolloutWinProb = 0.55 * calW + 0.45 * stats.winProb;
-          const raw12 = 0.5 * calSp.p12 + 0.5 * stats.prob12;
-          const raw13 = 0.5 * calSp.p13 + 0.5 * stats.prob13;
-          const raw14 = 0.5 * calSp.p14 + 0.5 * stats.prob14;
+          const raw12 = 0.7 * calSp.p12 + 0.3 * stats.prob12;
+          const raw13 = 0.7 * calSp.p13 + 0.3 * stats.prob13;
+          const raw14 = 0.7 * calSp.p14 + 0.3 * stats.prob14;
           const rawSum = raw12 + raw13 + raw14;
           const scale = rawSum > 1e-6 ? item.rolloutWinProb / rawSum : 0;
           item.prob12 = raw12 * scale;
@@ -861,9 +873,7 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
         }
       }
 
-      const head = evaluated.slice(0, k).sort((a, b) => b.qValue - a.qValue);
-      const tail = evaluated.slice(k);
-      evaluated.splice(0, evaluated.length, ...head, ...tail);
+      evaluated.sort((a, b) => b.qValue - a.qValue);
     }
   }
 
