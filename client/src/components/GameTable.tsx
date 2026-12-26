@@ -103,6 +103,13 @@ export const GameTable: React.FC<GameTableProps> = ({
   const [handView, setHandView] = useState<'columns' | 'groups' | 'rows'>('columns');
   const [sidebarTab, setSidebarTab] = useState<'closed' | 'chat' | 'log' | 'score'>('closed');
   const [showCardCounter, setShowCardCounter] = useState<boolean>(true);
+  const [autoCoach, setAutoCoach] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('guandan_auto_coach') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [muted, setMuted] = useState<boolean>(false);
   const [chatText, setChatText] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
@@ -110,6 +117,7 @@ export const GameTable: React.FC<GameTableProps> = ({
 
   const prevHistoryLenRef = useRef<number>(game.history.length);
   const prevPhaseRef = useRef<string>(game.phase);
+  const lastAutoCoachKeyRef = useRef<string | null>(null);
 
   const isHost = room.hostPlayerId === myPlayerId;
   const viewSeat: Seat = mySeat ?? 0;
@@ -152,6 +160,48 @@ export const GameTable: React.FC<GameTableProps> = ({
   useEffect(() => {
     setCycleIdx(0);
   }, [game.lastCombo, game.trickNumber, game.currentTurn]);
+
+  // Persist Auto Coach preference
+  useEffect(() => {
+    try {
+      localStorage.setItem('guandan_auto_coach', autoCoach ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    if (!autoCoach) {
+      lastAutoCoachKeyRef.current = null;
+    }
+  }, [autoCoach]);
+
+  // Automatically request ML Coach / Tribute Advisor once per turn when Auto Coach is enabled
+  useEffect(() => {
+    if (!autoCoach || !room.allowCoachHint || mySeat === null) return;
+    const isMyActionTurn =
+      game.currentTurn === mySeat &&
+      (game.phase === 'PLAYING' || game.phase === 'TRIBUTE_RETURN');
+    if (!isMyActionTurn || coachLoading) return;
+    if (game.phase === 'PLAYING' && coachAdvice) return;
+    if (game.phase === 'TRIBUTE_RETURN' && coachTribute) return;
+
+    const turnKey = `${game.handNumber}:${game.phase}:${game.trickNumber}:${game.history.length}:${game.currentTurn}:${game.myHand.length}`;
+    if (lastAutoCoachKeyRef.current === turnKey) return;
+    lastAutoCoachKeyRef.current = turnKey;
+    onRequestCoach();
+  }, [
+    autoCoach,
+    room.allowCoachHint,
+    mySeat,
+    game.handNumber,
+    game.phase,
+    game.trickNumber,
+    game.history.length,
+    game.currentTurn,
+    game.myHand.length,
+    coachAdvice,
+    coachTribute,
+    coachLoading,
+    onRequestCoach,
+  ]);
 
   const myHandSorted = useMemo(
     () => sortHand(game.myHand, game.currentLevel),
@@ -337,7 +387,11 @@ export const GameTable: React.FC<GameTableProps> = ({
     onSetBotSpeed(next);
   };
 
-  const sidebarVisible = sidebarTab !== 'closed' || Boolean(coachAdvice) || Boolean(coachTribute);
+  const sidebarVisible =
+    sidebarTab !== 'closed' ||
+    (autoCoach && room.allowCoachHint) ||
+    Boolean(coachAdvice) ||
+    Boolean(coachTribute);
   const winProbPctNS = Math.round((game.liveWinProbNS ?? 0.5) * 100);
 
   const renderSeatBadge = (seat: Seat, position: 'top' | 'left' | 'right') => {
@@ -564,6 +618,23 @@ export const GameTable: React.FC<GameTableProps> = ({
             >
               {muted ? <VolumeX className="w-3.5 h-3.5 text-rose-300" /> : <Volume2 className="w-3.5 h-3.5 text-amber-300" />}
             </button>
+
+            {room.allowCoachHint && (
+              <button
+                onClick={() => setAutoCoach((v) => !v)}
+                className={[
+                  'flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition',
+                  autoCoach
+                    ? 'bg-cyan-500/25 border-cyan-400/50 text-cyan-100'
+                    : 'bg-white/5 border-white/10 text-stone-300 hover:bg-white/10',
+                ].join(' ')}
+                title="Keep ML Strategy Coach pinned open and run automatically every time it is your turn"
+              >
+                <Brain className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Auto Coach</span>
+                <span className="text-[10px] font-mono opacity-80">{autoCoach ? 'ON' : 'OFF'}</span>
+              </button>
+            )}
 
             {mySeat !== null && game.myHand.length > 0 && (
               <button
@@ -977,13 +1048,27 @@ export const GameTable: React.FC<GameTableProps> = ({
                     )}
 
                     {room.allowCoachHint && isMyTurn && game.phase === 'PLAYING' && (
-                      <button
-                        onClick={onRequestCoach}
-                        disabled={coachLoading}
-                        className="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs text-cyan-200 font-semibold transition"
-                      >
-                        {coachLoading ? 'Thinking...' : 'ML Coach'}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={onRequestCoach}
+                          disabled={coachLoading}
+                          className="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs text-cyan-200 font-semibold transition"
+                        >
+                          {coachLoading ? 'Thinking...' : 'ML Coach'}
+                        </button>
+                        <button
+                          onClick={() => setAutoCoach((v) => !v)}
+                          className={[
+                            'px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition',
+                            autoCoach
+                              ? 'bg-cyan-400 text-jade-950 border-cyan-300'
+                              : 'bg-white/5 hover:bg-white/10 border-white/15 text-stone-300',
+                          ].join(' ')}
+                          title="Automatically run ML Coach every turn"
+                        >
+                          Auto {autoCoach ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
                     )}
 
                     {selectedIds.size > 0 && (
@@ -1163,16 +1248,30 @@ export const GameTable: React.FC<GameTableProps> = ({
         {/* Right Sidebar: ML Coach + Tabbed Chat / Play Log / Match Scoreboard */}
         {sidebarVisible && (
           <div className="lg:col-span-4 space-y-4">
-            {coachAdvice && (
+            {coachAdvice ? (
               <div className="rounded-2xl border border-cyan-400/40 bg-jade-950/90 p-4 space-y-3 shadow-xl">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-cyan-300 text-xs font-bold uppercase tracking-wider">
                     <Brain className="w-4 h-4" />
                     ML Strategy Coach
                   </div>
-                  <span className="text-[10px] font-mono text-stone-400">
-                    {coachAdvice.modelInfo.rolloutsRun} rollouts · {coachAdvice.modelInfo.computeMs}ms
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-mono text-stone-400">
+                      {coachAdvice.modelInfo.rolloutsRun} rollouts · {coachAdvice.modelInfo.computeMs}ms
+                    </span>
+                    <button
+                      onClick={() => setAutoCoach((v) => !v)}
+                      className={[
+                        'px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold border transition',
+                        autoCoach
+                          ? 'bg-cyan-500/25 border-cyan-400/50 text-cyan-200'
+                          : 'bg-white/5 border-white/15 text-stone-400 hover:text-stone-200',
+                      ].join(' ')}
+                      title="Toggle automatic ML Coach on every turn"
+                    >
+                      Auto {autoCoach ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-2">
@@ -1202,7 +1301,29 @@ export const GameTable: React.FC<GameTableProps> = ({
                   ))}
                 </div>
               </div>
-            )}
+            ) : autoCoach && room.allowCoachHint && !coachTribute ? (
+              <div className="rounded-2xl border border-cyan-400/30 bg-jade-950/85 p-4 space-y-2 shadow-xl">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-cyan-300 text-xs font-bold uppercase tracking-wider">
+                    <Brain className="w-4 h-4" />
+                    ML Strategy Coach
+                  </div>
+                  <button
+                    onClick={() => setAutoCoach(false)}
+                    className="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-cyan-500/25 border border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/35 transition"
+                  >
+                    Auto ON
+                  </button>
+                </div>
+                <p className="text-xs text-stone-300">
+                  {coachLoading
+                    ? 'Evaluating candidate plays with DanZero-v2 + CRN rollouts...'
+                    : game.phase === 'HAND_OVER' || game.phase === 'MATCH_OVER'
+                    ? 'Hand complete — Auto Coach will resume on the next deal.'
+                    : `Waiting for ${room.seats[game.currentTurn].name} — Auto Coach will run automatically on your turn.`}
+                </p>
+              </div>
+            ) : null}
 
             {coachTribute && (
               <div className="rounded-2xl border border-cyan-400/40 bg-jade-950/90 p-4 space-y-2.5 shadow-xl">
