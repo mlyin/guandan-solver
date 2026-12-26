@@ -224,4 +224,46 @@ describe('PyTorch DanZero-v2 ML Solver, Card Counter & Move Grader', () => {
     expect(res.recommended.combo?.label).toBe('Single BJ');
     expect(res.recommended.postMovePartition.turns).toBe(4);
   });
+
+  it('blocks the next opponent (顶下家): never leads a low pair into a 2-card next opponent or a low single into a 1-card next opponent', () => {
+    const weights = JSON.parse(fs.readFileSync(weightsPath, 'utf-8')) as ModelWeightsFile;
+    setNeuralNetWeights(weights);
+
+    // Real playtest blunder: West (seat 3, 14 cards) leads when South (next seat 0, opponent) has 2 cards
+    // and East (seat 1, partner) also has 2 cards. West MUST NOT lead Pair 44!
+    const westHand = parseCardTokens('4H 4D 6S 6C 8H 8D 9S 10S JS QS KS AD 3C 5D');
+    const res2 = solvePosition({
+      seat: 3,
+      hand: westHand,
+      level: 2,
+      handCounts: [2, 2, 20, 14], // South (rightOpp of West)=2, East (partner)=2, North=20, West=14
+      lastCombo: null,
+      lastComboSeat: null,
+      playedCards: [],
+      finishOrder: [],
+      rollouts: 14,
+    });
+    expect(res2.recommended.combo).not.toBeNull();
+    // Must not lead a low/mid pair into South's 2-card hand!
+    const isLowPair =
+      res2.recommended.combo?.type === 'PAIR' && (res2.recommended.combo?.primaryRank ?? 0) <= 11;
+    expect(isLowPair).toBe(false);
+
+    // Next opponent has 1 card left: must NOT lead a low single when multi-card combos exist!
+    const res1 = solvePosition({
+      seat: 3,
+      hand: westHand,
+      level: 2,
+      handCounts: [1, 10, 15, 14],
+      lastCombo: null,
+      lastComboSeat: null,
+      playedCards: [],
+      finishOrder: [],
+      rollouts: 14,
+    });
+    expect(res1.recommended.combo).not.toBeNull();
+    const isLowSingle =
+      res1.recommended.combo?.type === 'SINGLE' && (res1.recommended.combo?.primaryRank ?? 0) <= 12;
+    expect(isLowSingle).toBe(false);
+  });
 });

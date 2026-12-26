@@ -8,6 +8,7 @@ import {
   MoveComparison,
   MoveEvaluation,
   PAGAT_MAIN_RULES,
+  PlayRecord,
   RulesConfig,
   Seat,
   SolverResponse,
@@ -55,6 +56,8 @@ export interface SolvePositionInput {
   lastComboSeat: Seat | null;
   playedCards: Card[];
   finishOrder: Seat[];
+  /** Optional play history of the current hand for belief-constrained CRN determinization */
+  history?: PlayRecord[];
   rules?: RulesConfig;
   rollouts?: number;
   topKForRollouts?: number;
@@ -201,7 +204,9 @@ function grandmasterTacticalAdjustment(
   const rightOpp = nextSeatCCW(seat);
   const leftOpp = nextSeatCCW(pSeat);
   const partnerCnt = handCounts[pSeat];
-  const activeOpps = [handCounts[rightOpp], handCounts[leftOpp]].filter((c) => c > 0);
+  const rightOppCnt = handCounts[rightOpp];
+  const leftOppCnt = handCounts[leftOpp];
+  const activeOpps = [rightOppCnt, leftOppCnt].filter((c) => c > 0);
   const minOpp = activeOpps.length > 0 ? Math.min(...activeOpps) : 27;
   const myCnt = hand.length;
   const isLeading = lastCombo === null;
@@ -220,6 +225,9 @@ function grandmasterTacticalAdjustment(
     if (lastByPartner) {
       adj += 0.45;
       if (lastCombo && lastCombo.primaryRank >= 12) adj += 0.35;
+    } else if (minOpp <= 2) {
+      // Critical endgame: passing an opponent's play when an opponent is at 1-2 cards risks instant loss
+      adj -= 1.25;
     } else if (minOpp <= 4) {
       // Dangerous to pass when an opponent is almost out
       adj -= 0.75;
@@ -282,9 +290,55 @@ function grandmasterTacticalAdjustment(
         else if (action.primaryRank === 14 && action.cards.length <= 2) adj -= 0.35; // Keep Level cards for control
         if (wildsUsed > 0 && action.cards.length <= 2) adj -= 0.65 * wildsUsed;
       }
-      // Feed partner when partner has <= 3 cards and is close to going out
-      if (partnerCnt > 0 && partnerCnt <= 3 && action.cards.length === partnerCnt && action.primaryRank <= 9) {
+      // Safe partner feeding: ONLY feed partner's exact card count when the next opponent (rightOpp)
+      // acting BEFORE partner does NOT also threaten to go out on that same combo size!
+      const rightOppThreatensSameSize =
+        rightOppCnt > 0 && (rightOppCnt === action.cards.length || rightOppCnt <= 2);
+      if (
+        partnerCnt > 0 &&
+        partnerCnt <= 3 &&
+        action.cards.length === partnerCnt &&
+        action.primaryRank <= 9 &&
+        !rightOppThreatensSameSize
+      ) {
         adj += 0.75;
+      }
+
+      // Seat-order blocking (顶下家): NEVER gift-wrap the next opponent's exact winning card count!
+      if (rightOppCnt === 1) {
+        if (action.type === 'SINGLE') {
+          if (action.primaryRank <= 10) adj -= 3.0;
+          else if (action.primaryRank <= 13) adj -= 2.0;
+          else adj += 0.35; // High trump/Joker blocks a 1-card opponent cleanly
+        } else if (action.cards.length >= 2) {
+          adj += 0.95; // Multi-card lead is completely unplayable by a 1-card opponent!
+        }
+      } else if (rightOppCnt === 2) {
+        if (action.type === 'PAIR') {
+          if (action.primaryRank <= 11) adj -= 2.4; // Never lead a low/mid pair into a 2-card next opponent!
+          else if (action.primaryRank <= 13) adj -= 0.9;
+        } else if (action.cards.length >= 3) {
+          adj += 0.9; // 3+ card combo cannot be touched by a 2-card opponent!
+        } else if (action.type === 'SINGLE') {
+          // Forcing singles disrupts a 2-card opponent holding a pair and lets partner intercept
+          adj += action.primaryRank >= 9 ? 0.65 : 0.45;
+        }
+      } else if (rightOppCnt === 3) {
+        if (action.type === 'TRIPLE' && action.primaryRank <= 11) {
+          adj -= 1.85;
+        } else if (action.cards.length >= 4) {
+          adj += 0.7;
+        }
+      } else if (rightOppCnt === 5) {
+        if (action.cards.length === 5 && action.primaryRank <= 9) {
+          adj -= 1.05;
+        }
+      }
+      // Also guard against feeding a 1-2 card leftOpp when partner has many cards
+      if (leftOppCnt === 1 && partnerCnt >= 6 && action.type === 'SINGLE' && action.primaryRank <= 10) {
+        adj -= 1.1;
+      } else if (leftOppCnt === 2 && partnerCnt >= 6 && action.type === 'PAIR' && action.primaryRank <= 10) {
+        adj -= 0.95;
       }
     } else if (lastCombo && lastCombo.bombTier === 0) {
       // Following an ordinary play: avoid burning Jokers on genuinely low singles in the opening phase.
@@ -409,28 +463,117 @@ function filterTopFastCandidates(
   return keep.slice(0, 12);
 }
 
-/** Pre-sample N determinized unseen-hand deals ONCE so all candidates are evaluated with Common Random Numbers (CRN)! */
+interface SeatBelief {
+  /** Soft upper bound on single rank held (if seat passed an opponent's single without yielding to partner) */
+  passedSingleRank: number;
+  /** True if seat is down to 2 cards and passed on a single — strong signal they hold a Pair! */
+  likelyPair2: boolean;
+}
+
+function buildSeatBeliefs(
+  history: PlayRecord[] | undefined,
+  handCounts: [number, number, number, number]
+): [SeatBelief, SeatBelief, SeatBelief, SeatBelief] {
+  const beliefs: [SeatBelief, SeatBelief, SeatBelief, SeatBelief] = [
+    { passedSingleRank: 17, likelyPair2: false },
+    { passedSingleRank: 17, likelyPair2: false },
+    { passedSingleRank: 17, likelyPair2: false },
+    { passedSingleRank: 17, likelyPair2: false },
+  ];
+  if (!history || history.length === 0) return beliefs;
+
+  let activeCombo: Combo | null = null;
+  let activeSeat: Seat | null = null;
+  let activeTrick = -1;
+
+  for (const rec of history) {
+    if (rec.trickNumber !== activeTrick) {
+      activeCombo = null;
+      activeSeat = null;
+      activeTrick = rec.trickNumber;
+    }
+    if (rec.combo !== null) {
+      activeCombo = rec.combo;
+      activeSeat = rec.seat;
+    } else if (activeCombo !== null && activeSeat !== null) {
+      const yieldedToPartner = seatTeam(rec.seat) === seatTeam(activeSeat);
+      if (!yieldedToPartner && activeCombo.bombTier === 0 && activeCombo.type === 'SINGLE') {
+        beliefs[rec.seat].passedSingleRank = Math.min(
+          beliefs[rec.seat].passedSingleRank,
+          activeCombo.primaryRank
+        );
+        if (handCounts[rec.seat] === 2 && rec.remainingAfter === 2) {
+          beliefs[rec.seat].likelyPair2 = true;
+        }
+      }
+    }
+  }
+  return beliefs;
+}
+
+/**
+ * Pre-sample N belief-constrained determinized unseen-hand deals ONCE so all candidates
+ * are evaluated with Common Random Numbers (CRN) reflecting play history!
+ */
 function sampleDeterminizedDeals(
   unseenPool: Card[],
   mySeat: Seat,
   myHand: Card[],
   handCounts: [number, number, number, number],
   nRollouts: number,
-  seed: number
+  seed: number,
+  level: LevelRank,
+  history?: PlayRecord[]
 ): [Card[], Card[], Card[], Card[]][] {
   const rng = mulberry32(seed);
+  const beliefs = buildSeatBeliefs(history, handCounts);
   const deals: [Card[], Card[], Card[], Card[]][] = [];
+
   for (let r = 0; r < nRollouts; r++) {
-    const shuffled = shuffleCards(unseenPool, rng);
+    const remaining = shuffleCards(unseenPool, rng);
     const simHands: [Card[], Card[], Card[], Card[]] = [[], [], [], []];
     simHands[mySeat] = myHand.slice();
-    let offset = 0;
-    for (let s = 0 as Seat; s < 4; s = (s + 1) as Seat) {
-      if (s === mySeat) continue;
-      const need = Math.min(handCounts[s], Math.max(0, shuffled.length - offset));
-      simHands[s] = shuffled.slice(offset, offset + need);
-      offset += need;
+
+    const otherSeats = ([0, 1, 2, 3] as Seat[]).filter((s) => s !== mySeat && handCounts[s] > 0);
+    // Assign likely-Pair 2-card seats first (~70% of deals when a pair exists in unseen pool)
+    const assigned = new Set<Seat>();
+    for (const s of otherSeats) {
+      if (handCounts[s] === 2 && (beliefs[s].likelyPair2 || rng() < 0.45)) {
+        const byRank = new Map<number, number[]>();
+        for (let i = 0; i < remaining.length; i++) {
+          const rk = remaining[i].rank;
+          if (rk >= 15) continue;
+          const arr = byRank.get(rk) ?? [];
+          arr.push(i);
+          byRank.set(rk, arr);
+        }
+        const pairRanks = [...byRank.entries()].filter(([, idxs]) => idxs.length >= 2);
+        if (pairRanks.length > 0 && (beliefs[s].likelyPair2 ? rng() < 0.78 : rng() < 0.35)) {
+          const [, idxs] = pairRanks[Math.floor(rng() * pairRanks.length)];
+          const i1 = idxs[0];
+          const i2 = idxs[1];
+          simHands[s] = [remaining[i1], remaining[i2]];
+          remaining.splice(Math.max(i1, i2), 1);
+          remaining.splice(Math.min(i1, i2), 1);
+          assigned.add(s);
+        }
+      }
     }
+
+    // Fill remaining seats respecting soft passed-single upper bounds (~80% adherence so surprises stay modeled)
+    const openSeats = otherSeats.filter((s) => !assigned.has(s));
+    const slotsLeft = new Map<Seat, number>(openSeats.map((s) => [s, handCounts[s]]));
+    for (const card of remaining) {
+      const lv = levelOrderValue(card.rank, level);
+      const avail = openSeats.filter((s) => (slotsLeft.get(s) ?? 0) > 0);
+      if (avail.length === 0) break;
+      const preferred = avail.filter((s) => lv <= beliefs[s].passedSingleRank + 1);
+      const poolSeats = preferred.length > 0 && rng() < 0.8 ? preferred : avail;
+      const pickSeat = poolSeats[Math.floor(rng() * poolSeats.length)];
+      simHands[pickSeat].push(card);
+      slotsLeft.set(pickSeat, (slotsLeft.get(pickSeat) ?? 1) - 1);
+    }
+
     deals.push(simHands);
   }
   return deals;
@@ -801,7 +944,7 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
 
   evaluated.sort((a, b) => b.qValue - a.qValue);
 
-  // Phase 2: Exact Common-Random-Numbers (CRN) Determinized IS-MCTS rollouts ONLY on viable top candidates!
+  // Phase 2: Belief-Constrained Common-Random-Numbers (CRN) IS-MCTS rollouts on viable top candidates!
   let rolloutsExecuted = 0;
   if (rollouts > 0 && evaluated.length > 1) {
     const knownIds = new Set<number>([
@@ -809,24 +952,30 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
       ...input.playedCards.map((c) => c.id),
     ]);
     const unseenPool = createDeck().filter((c) => !knownIds.has(c.id));
+    const minActiveCnt = Math.min(...input.handCounts.filter((c) => c > 0));
+    const isEndgame = minActiveCnt <= 6 || unseenPool.length <= 24;
+    const effRollouts = isEndgame ? Math.min(28, Math.max(rollouts, 20)) : rollouts;
     const bestPrior = evaluated[0].priorScore;
-    // Never waste rollouts on moves already dominated by > 0.85 levels (prevents noise from resurrecting blunders!)
+    // Never waste rollouts on moves already dominated by > 0.85 levels (wider 1.15 window in critical endgames)
+    const cutoff = isEndgame ? 1.15 : 0.85;
     const viableCount = Math.min(
       topKForRollouts,
-      evaluated.filter((e) => e.priorScore >= bestPrior - 0.85).length
+      evaluated.filter((e) => e.priorScore >= bestPrior - cutoff).length
     );
     const k = Math.max(1, viableCount);
 
     if (k > 1) {
-      // Sample identical CRN deals ONCE for all k viable candidates!
+      // Sample identical belief-weighted CRN deals ONCE for all k viable candidates!
       const baseSeed = 1337 + input.hand.length * 31 + input.playedCards.length * 7 + input.level * 13;
       const crnDeals = sampleDeterminizedDeals(
         unseenPool,
         input.seat,
         input.hand,
         input.handCounts,
-        rollouts,
-        baseSeed
+        effRollouts,
+        baseSeed,
+        input.level,
+        input.history
       );
 
       let meanRolloutGain = 0;
@@ -836,7 +985,7 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
         if (item.combo && item.combo.cards.length === input.hand.length) continue;
 
         const stats = runDeterminizedRollouts(net, input, item.combo, crnDeals);
-        rolloutsExecuted += rollouts;
+        rolloutsExecuted += effRollouts;
         item.didRollout = true;
         item.rawRolloutStats = stats;
         meanRolloutGain += stats.expectedLevelGain;
@@ -845,7 +994,11 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
 
       if (rolledCount > 0) {
         meanRolloutGain /= rolledCount;
-        const advWeight = 0.32 * (rollouts / (rollouts + 10));
+        // In sharp endgames (<=6 cards), trust CRN rollouts more strongly so forced checkmates & blocks dominate
+        const advWeight = isEndgame
+          ? 0.55 * (effRollouts / (effRollouts + 8))
+          : 0.32 * (effRollouts / (effRollouts + 10));
+        const advCap = isEndgame ? 1.1 : 0.45;
 
         for (let i = 0; i < k; i++) {
           const item = evaluated[i];
@@ -853,7 +1006,7 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
           if (!stats) continue;
 
           // Unified variance-canceled CRN score so rank order, displayed lv, and displayed % W stay strictly monotonic
-          const crnAdv = clamp((stats.expectedLevelGain - meanRolloutGain) * advWeight, -0.45, 0.45);
+          const crnAdv = clamp((stats.expectedLevelGain - meanRolloutGain) * advWeight, -advCap, advCap);
           const unifiedGain = clamp(item.priorScore + crnAdv, -4, 4);
           item.qValue = unifiedGain;
           item.expectedLevelGain = unifiedGain;
@@ -1061,7 +1214,10 @@ export function chooseBotMove(
     state.hands[2].length,
     state.hands[3].length,
   ];
-  const rollouts = difficulty === 'master' ? 14 : 0;
+  const minActiveCnt = Math.min(...handCounts.filter((c) => c > 0));
+  const isEndgame = minActiveCnt <= 6;
+  const rollouts =
+    difficulty === 'master' ? (isEndgame ? 22 : 14) : difficulty === 'strong' && isEndgame ? 12 : 0;
   const solved = solvePosition({
     seat,
     hand: state.hands[seat],
@@ -1071,6 +1227,7 @@ export function chooseBotMove(
     lastComboSeat: state.lastComboSeat,
     playedCards: state.playedCards,
     finishOrder: state.finishOrder,
+    history: state.history,
     rules: state.rules,
     rollouts,
     topKForRollouts: 5,

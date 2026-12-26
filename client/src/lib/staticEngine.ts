@@ -349,6 +349,7 @@ export class LocalBrowserRoom {
                   lastComboSeat: g.lastComboSeat,
                   playedCards: g.playedCards,
                   finishOrder: g.finishOrder,
+                  history: g.history,
                   rules: g.rules,
                   rollouts: 14,
                 });

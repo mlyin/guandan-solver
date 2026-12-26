@@ -423,6 +423,7 @@ export class RoomManager {
               lastComboSeat: room.game.lastComboSeat,
               playedCards: room.game.playedCards,
               finishOrder: room.game.finishOrder,
+              history: room.game.history,
               rules: room.game.rules,
               rollouts: 14,
             });
