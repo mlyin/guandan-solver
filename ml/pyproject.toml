@@ -1,0 +1,9 @@
+[project]
+name = "guandan-ml"
+version = "0.1.0"
+description = "DanZero-inspired Deep Monte Carlo RL trainer for Pagat Guan Dan"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "numpy>=1.26.0",
+    "torch>=2.4.0",
+]

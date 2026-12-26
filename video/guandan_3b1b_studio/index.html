@@ -1,0 +1,869 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Inside a Guan Dan AI — DanZero-v2</title>
+<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js"}}</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from "three";
+import { RoundedBoxGeometry } from "/node_modules/three/examples/jsm/geometries/RoundedBoxGeometry.js";
+import { ExplainerStage } from "/core/runtime/stage.js";
+import { clamp, createRng, lerp, smoothstep as ramp, stagger } from "/core/runtime/motion.js";
+
+// Exact 7-act timeline calibrated to Kokoro neural narration
+const T = {
+  introEnd: 16.50,
+  vecEnd: 26.89,
+  invEnd: 40.35,
+  mlpEnd: 58.99,
+  extrapEnd: 74.39,
+  dupMid: 85.40,
+  dupEnd: 93.65,
+  total: 107.03,
+};
+
+const chapters = [
+  { start: 0, end: T.introEnd, title: "Inside a Guan Dan AI" },
+  { start: T.introEnd, end: T.vecEnd, title: "112-dim state-action vector" },
+  { start: T.vecEnd, end: T.invEnd, title: "Level-invariant encoding" },
+  { start: T.invEnd, end: T.mlpEnd, title: "127,687-parameter Residual MLP" },
+  { start: T.mlpEnd, end: T.extrapEnd, title: "Fixing Trick-1 bomb hallucinations" },
+  { start: T.extrapEnd, end: T.dupEnd, title: "2v2 duplicate tournaments" },
+  { start: T.dupEnd, end: T.total, title: "Intuition + CRN search" },
+];
+
+const st = new ExplainerStage({
+  id: "guandan-ai-3b1b",
+  title: document.title,
+  duration: T.total,
+  fps: 30,
+  bg: "#080808",
+  chapters,
+  events: [
+    { t: 0.15, sfx: "sub_drop", gain: 0.72 },
+    { t: 15.90, sfx: "whoosh", gain: 0.65 },
+    { t: 17.20, sfx: "radar_ping", gain: 0.55 },
+    { t: 26.55, sfx: "whoosh", gain: 0.65 },
+    { t: 31.20, sfx: "chime", gain: 0.72 },
+    { t: 40.05, sfx: "whoosh", gain: 0.68 },
+    { t: 45.50, sfx: "riser", gain: 0.62 },
+    { t: 52.80, sfx: "chime", gain: 0.68 },
+    { t: 58.70, sfx: "whoosh", gain: 0.65 },
+    { t: 66.20, sfx: "sub_drop", gain: 0.80 },
+    { t: 69.50, sfx: "chime", gain: 0.66 },
+    { t: 74.10, sfx: "whoosh", gain: 0.65 },
+    { t: 79.40, sfx: "pop", gain: 0.62 },
+    { t: 85.30, sfx: "whoosh", gain: 0.60 },
+    { t: 89.20, sfx: "chime", gain: 0.68 },
+    { t: 93.40, sfx: "whoosh", gain: 0.65 },
+    { t: 98.20, sfx: "chime", gain: 0.75 },
+  ],
+});
+
+st.meta.bgm = "editorial_pulse";
+st.meta.lang = "en";
+st.meta.narration = [
+  { at: 0.35, text: "How does a neural network look at twenty-seven Guan Dan cards and choose a winning play? If you took machine learning in college, the core idea is still familiar: turn the board into a vector, and pass it through tunable matrices." },
+  { at: 16.50, text: "We encode your hand, every unseen card left in the deck, the active level card, and one candidate play into one hundred twelve numbers." },
+  { at: 26.89, text: "One clever shortcut: whichever rank matches the current level always maps into slot fourteen. That makes the network level-invariant—one brain masters every level from two to Ace." },
+  { at: 40.35, text: "That vector flows through three hidden layers of two hundred twenty-four neurons, linked by residual skip paths. Multiply the matrix sizes, add the biases, and you get exactly one hundred twenty-seven thousand, six hundred eighty-seven trainable weights." },
+  { at: 58.99, text: "Early on, the model never saw an expert waste a bomb on trick one—so it wildly overestimated one. Training on negative blunders with a ranking loss pushes bad bombs down, and lifts true winners." },
+  { at: 74.39, text: "To test it fairly, every head-to-head match is still two-versus-two. We deal the exact same four hands twice and rotate the teams ninety degrees, so luck cancels out—ninety-eight point five percent against greedy, and fifty-one percent against our strong heuristic." },
+  { at: 93.65, text: "At game time, this network prunes weak plays in under a millisecond, then Common Random Numbers rollouts break close ties—saving your bombs for the play that wins the hand." },
+];
+
+const paper = "#FAF9F5", blue = "#58C4DD", gold = "#FFE36A", red = "#FC6255", green = "#83C167", muted = "#CBCAC7";
+const serif = '"Times New Roman", "Liberation Serif", Times, serif';
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+const ctx = st.ctx;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(1);
+renderer.setClearColor(0x000000, 0);
+renderer.setSize(st.W, st.H, false);
+st.onResize((w, h) => renderer.setSize(w, h, false));
+
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera();
+const key = new THREE.DirectionalLight(0xfff6e8, 3.15);
+const rim = new THREE.DirectionalLight(0xc9e7ff, 2.65);
+scene.add(key, rim, new THREE.HemisphereLight(0xf7faff, 0x85859a, 0.94));
+
+function lens(cx, cy, distance, pixelsPerUnit) {
+  cam.position.set(0, 0, distance);
+  cam.near = distance / 100;
+  cam.far = distance * 3;
+  cam.fov = 360 / Math.PI * Math.atan(st.H / (2 * distance * pixelsPerUnit));
+  cam.setViewOffset(st.W, st.H, st.W / 2 - cx, st.H / 2 - cy, st.W, st.H);
+  cam.updateMatrixWorld();
+}
+function project(point) {
+  const p = point.clone().project(cam);
+  return { x: (1 + p.x) * st.W / 2, y: (1 - p.y) * st.H / 2 };
+}
+function expose() {
+  renderer.render(scene, cam);
+  ctx.drawImage(renderer.domElement, 0, 0);
+}
+function label(text, x, y, size, width, color = paper, alpha = 1, role = "label", style = "normal") {
+  if (alpha <= 0.005) return;
+  st.drawText(text, x, y, {
+    align: "center", baseline: "middle", family: serif, weight: 400, style, size, maxWidth: width,
+    color, alpha, role, shadowColor: "#000", shadowBlur: 5,
+  });
+}
+function heading(text, alpha = 1) {
+  label(text, st.W / 2, st.safe.top + (st.isPortrait ? 112 : 56),
+    st.isPortrait ? 92 : 94, st.safe.w - 36, paper, alpha, "headline");
+}
+function stroke(points, color, width, alpha = 1, dash = null) {
+  if (alpha <= 0.005) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  if (dash) ctx.setLineDash(dash);
+  ctx.beginPath();
+  points.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.stroke();
+  ctx.restore();
+}
+function add(parent, geometry, material) {
+  const mesh = new THREE.Mesh(geometry, material);
+  parent.add(mesh);
+  return mesh;
+}
+function group(parent = scene) {
+  const g = new THREE.Group();
+  parent.add(g);
+  return g;
+}
+const basic = (options) => new THREE.MeshBasicMaterial(options);
+const solid = (color, map = null) => new THREE.MeshStandardMaterial({
+  color, map, roughness: 0.38, metalness: 0.12,
+});
+const box = new THREE.BoxGeometry();
+const plane = new THREE.PlaneGeometry();
+const sphere = new THREE.SphereGeometry(1, 24, 16);
+const edges = new THREE.EdgesGeometry(box);
+function outline(mesh, color, opacity) {
+  const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({
+    color, transparent: true, opacity, depthWrite: false,
+  }));
+  mesh.add(line);
+  return line;
+}
+
+function finish(canvas) {
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  return texture;
+}
+function shadeMap(stops, horizontal = false) {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 256;
+  const g = canvas.getContext("2d");
+  const grad = g.createLinearGradient(0, 0, horizontal ? 256 : 72, horizontal ? 0 : 230);
+  for (const [at, level] of stops) grad.addColorStop(at, `rgb(${level},${level},${level})`);
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 256, 256);
+  return finish(canvas);
+}
+const silver = shadeMap([[0, 204], [0.05, 244], [0.64, 255], [0.94, 192], [1, 130]], true);
+const satin = shadeMap([[0, 255], [0.27, 235], [0.78, 187], [1, 153]]);
+const enamel = shadeMap([[0, 255], [0.32, 197], [0.86, 129], [1, 164]]);
+const pigment = shadeMap([[0, 255], [0.08, 247], [0.9, 201], [1, 183]]);
+
+// Nine ruled matrix-vector product panels printed directly onto each 3D neural slab
+function matrixPrint(seed) {
+  const rand = createRng(seed);
+  const sheet = document.createElement("canvas");
+  sheet.width = 1920;
+  sheet.height = 1500;
+  const g = sheet.getContext("2d");
+  const wash = g.createLinearGradient(0, 0, 1420, 1500);
+  wash.addColorStop(0, "#202022");
+  wash.addColorStop(0.56, "#101012");
+  wash.addColorStop(1, "#060608");
+  g.fillStyle = wash;
+  g.fillRect(0, 0, sheet.width, sheet.height);
+  g.font = 'bold 23px "Times New Roman", serif';
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  const number = (v) => (v <= -0.005 ? "−" : "+") + Math.abs(v).toFixed(2).replace(/^0/, "");
+  for (let k = 0; k < 9; k++) {
+    g.save();
+    g.translate(640 * (k % 3), 500 * Math.floor(k / 3));
+    g.strokeStyle = "#DCD9D0";
+    g.lineWidth = 4;
+    g.strokeRect(2, 2, 636, 496);
+    const hot = 1 + Math.floor(rand() * 7);
+    const input = Array.from({ length: 9 }, () => (2 + Math.floor(16 * rand())) / 100);
+    g.fillStyle = "#52441A";
+    g.fillRect(24, 55 + 44 * hot, 433, 37);
+    g.fillRect(580, 55 + 44 * hot, 48, 37);
+    for (let r = 0; r < 9; r++) {
+      const y = 74 + 44 * r;
+      let sum = 0;
+      for (let c = 0; c < 9; c++) {
+        const v = Math.round(194 * rand() - 97) / 100;
+        sum += v * input[c];
+        g.globalAlpha = r === hot ? 1 : 0.55 + 0.45 * Math.abs(v);
+        g.fillStyle = r === hot ? "#FFEB82" : v < 0 ? "#FF8073" : "#78E4DC";
+        g.fillText(number(v), 48 + 48 * c, y);
+      }
+      g.globalAlpha = 1;
+      g.fillStyle = "#F7F1C7";
+      g.fillText(number(input[r]), 504, y);
+      g.fillStyle = r === hot ? "#FFFF62" : "#EAE8DF";
+      g.fillText(number(sum), 604, y, 45);
+    }
+    g.lineWidth = 3;
+    for (const [x, dir] of [[19, 1], [461, -1], [478, 1], [530, -1], [578, 1], [630, -1]]) {
+      g.beginPath();
+      g.moveTo(x + 9 * dir, 46);
+      g.lineTo(x, 46);
+      g.lineTo(x, 454);
+      g.lineTo(x + 9 * dir, 454);
+      g.stroke();
+    }
+    g.fillStyle = paper;
+    g.font = 'bold 36px "Times New Roman", serif';
+    g.fillText("=", 554, 250);
+    g.restore();
+  }
+  return finish(sheet);
+}
+
+// ============================================================================
+// 1. 3D METALLIC MATRIX SLAB STACK (Bookend + Residual MLP Cutaway)
+// ============================================================================
+const prints = [matrixPrint(17), matrixPrint(41), matrixPrint(89)];
+const stack = group();
+stack.renderOrder = 30;
+function borderLoop(path, x, y) {
+  path.moveTo(-x, -y); path.lineTo(-x, y); path.lineTo(x, y); path.lineTo(x, -y); path.closePath();
+  return path;
+}
+const border = borderLoop(new THREE.Shape(), 3.2, 2.5);
+border.holes.push(borderLoop(new THREE.Path(), 3.15, 2.45));
+const borderGeometry = new THREE.ShapeGeometry(border);
+
+// 6 slabs: Input(112) -> Hidden1(224) -> Hidden2(224) -> Hidden3(224) -> Value(Q) -> Outcomes(6)
+const layers = Array.from({ length: 6 }, (_, i) => {
+  const page = group(stack);
+  const slab = add(page, box, solid("#DDDBD6", silver));
+  slab.material.transparent = true;
+  slab.material.depthWrite = false;
+  slab.material.side = THREE.FrontSide;
+  const face = add(page, plane, basic({ map: prints[i % 3], transparent: true, depthWrite: false }));
+  face.scale.set(6.4, 5, 1);
+  const edge = outline(slab, paper, 0.42);
+  const active = add(page, borderGeometry, basic({ color: gold, transparent: true, depthWrite: false }));
+  active.position.z = 0.075;
+  page.renderOrder = 3 * i;
+  slab.renderOrder = 0; face.renderOrder = 1; edge.renderOrder = 2; active.renderOrder = 3;
+  return { page, slab, face, edge, active };
+});
+const leaves = Array.from({ length: 5 }, (_, i) => {
+  const sheet = add(stack, box, basic({ color: paper, transparent: true, depthWrite: false }));
+  sheet.scale.set(6.4, 5, 0.2);
+  const spine = add(sheet, plane, basic({ color: paper, transparent: true, depthWrite: false }));
+  spine.rotation.y = -Math.PI / 2;
+  spine.position.x = -0.501;
+  sheet.renderOrder = 30 + i * 2;
+  spine.renderOrder = sheet.renderOrder + 1;
+  return { sheet, spine };
+});
+
+// 21 glowing signal fibers + 2 glowing EMERALD 3D Residual Skip Arcs arching above layers 1->2 and 2->3
+const signals = group(stack);
+signals.renderOrder = 40;
+const strands = Array.from({ length: 21 }, (_, i) => {
+  const color = [blue, "#FF9185", gold, green][i % 4];
+  const path = new THREE.CatmullRomCurve3(layers.map((_, k) =>
+    V(0.82 * Math.sin(i * 4 + k), 0.15 * (i - 10) + 0.20 * Math.sin(k * 2 + i), 2 * k - 5)));
+  const geometry = new THREE.TubeGeometry(path, 100, i === 10 ? 0.024 : 0.013, 6, false);
+  const ink = (opacity) => basic({ color, transparent: true, opacity, depthWrite: false });
+  const track = add(signals, geometry, ink(0.42));
+  const tail = add(signals, geometry.clone(), ink(0.96));
+  const dot = add(signals, sphere, ink(1));
+  tail.renderOrder = 1; dot.renderOrder = 2;
+  return { path, track, tail, dot };
+});
+const skipArcs = [1, 2].map((fromLayer) => {
+  const z0 = (fromLayer - 2.5) * 2;
+  const z1 = (fromLayer + 1 - 2.5) * 2;
+  const curve = new THREE.CubicBezierCurve3(
+    V(0, 2.56, z0), V(0, 3.38, z0 + 0.35), V(0, 3.38, z1 - 0.35), V(0, 2.56, z1)
+  );
+  const geo = new THREE.TubeGeometry(curve, 64, 0.048, 10, false);
+  const tube = add(signals, geo, basic({ color: green, transparent: true, opacity: 0.95, depthWrite: false }));
+  const arrow = add(signals, new THREE.ConeGeometry(0.14, 0.32, 16), basic({ color: green, transparent: true, opacity: 0.98 }));
+  const pulse = add(signals, sphere, basic({ color: "#E8FFE0" }));
+  pulse.scale.setScalar(0.11);
+  tube.renderOrder = 5; arrow.renderOrder = 6; pulse.renderOrder = 7;
+  return { curve, tube, arrow, pulse, fromLayer };
+});
+
+function bookend(t, closing) {
+  const { isPortrait: p, W, H, safe: s } = st;
+  const u = closing ? (t - T.dupEnd) / (T.total - T.dupEnd) : t / T.introEnd;
+  const push = closing ? 0 : ramp(0.88, 1.0, u);
+  const open = closing ? 0.14 + 0.65 * ramp(0.0, 0.55, u) : ramp(-0.08, 0.86, u);
+  const gap = 0.76 + 0.42 * open;
+  const distance = 25 - 3.6 * open - 10 * push;
+  const scale = (p ? 114 : 134) * (1 + 0.05 * open + 1.05 * push ** 2);
+  const cx = p ? W / 2 + 110 : 735;
+  const cy = p ? s.top + 410 : H / 2;
+  lens(lerp(cx, W / 2, push), lerp(cy, H / 2, push), distance, scale);
+  stack.rotation.set(0.049 - 0.088 * open, 0.72 - 0.24 * open - 0.38 * push, 0, "XYZ");
+  layers.forEach(({ page, slab, face, edge, active }, i) => {
+    active.visible = false;
+    page.position.z = (i - 5) * gap;
+    slab.scale.set(6.4, 5, gap * 0.945);
+    slab.material.opacity = 1;
+    slab.material.color.setScalar(0.53 + i * 0.064);
+    face.position.z = slab.scale.z / 2 + 0.004;
+    face.material.opacity = 1;
+    face.material.color.setScalar(i === 5 ? 1 : 0.055);
+    edge.material.color.set(paper);
+    edge.material.opacity = i === 5 ? 0.85 : 0.25;
+  });
+  leaves.forEach(({ sheet, spine }, i) => {
+    sheet.position.z = (i + 1) * (0.77 + 0.18 * open);
+    sheet.material.opacity = (0.036 - 0.005 * i) * (1 - push);
+    spine.material.opacity = (0.035 + i * 0.009) * (1 - push);
+  });
+  expose();
+
+  const x = p ? W / 2 : s.right - 312;
+  const w = p ? s.w - 48 : 610;
+  if (!closing) {
+    const alpha = 1 - ramp(0.80, 0.89, u);
+    label("Inside a", x, p ? 1105 : 318, p ? 148 : 138, w, paper, alpha, "headline");
+    label("Guan Dan", x, (p ? 1288 : 505) - 10 * open, p ? 168 : 158, w, gold, alpha, "headline");
+    label("AI", x, (p ? 1496 : 708) - 14 * open, p ? 245 : 228, w, paper, alpha, "headline");
+    const subA = ramp(0.30, 0.42, u) * alpha;
+    label("x ∈ ℝ¹¹²  →  f(x)  →  Q ∈ [−4, +4]", x, p ? 1645 : 865, p ? 44 : 42, w, blue, subA, "equation", "italic");
+  } else {
+    const rev1 = ramp(0.05, 0.22, u);
+    const rev2 = ramp(0.28, 0.46, u);
+    const rev3 = ramp(0.50, 0.68, u);
+    label("Intuition filters.", x, p ? 1110 : 320, p ? 98 : 88, w, paper, rev1, "headline");
+    label("CRN search picks:", x, p ? 1255 : 468, p ? 92 : 84, w, blue, rev2, "headline");
+    label("Full House", x, (p ? 1455 : 676) + 22 * (1 - rev3), p ? 168 : 154, w, gold, rev3, "prediction");
+    const y = p ? 1568 : 782, half = p ? 300 : 275;
+    stroke([[x - half, y], [x - half + 2 * half * ramp(0.60, 0.82, u), y]], gold, 4, rev3);
+    label("Saves bombs  ·  Wins the hand", x, p ? 1640 : 852, p ? 44 : 40, w, muted, ramp(0.68, 0.85, u), "explanation");
+  }
+}
+
+function layerShot(t) {
+  const { W, isPortrait: p, safe: s } = st;
+  const u = clamp((t - T.invEnd) / (T.mlpEnd - T.invEnd));
+  const sweep = ramp(0, 1, u);
+  const unfold = ramp(0, 0.22, u);
+  const spread = (p ? 0.92 : 1.26) * lerp(0.50, 1, unfold);
+  const wave = lerp(-0.18, 5.18, ramp(0.05, 0.86, u));
+  const turn = ramp(0, 0.46, u) - 0.26 * ramp(0.57, 1, u);
+  const scale = (p ? 110 : 106) + 10 * (1 - unfold) + 3 * sweep;
+
+  lens(W / 2 + (p ? 0 : 62 * (0.5 - sweep)), p ? 930 : 548, 72 - 8 * sweep, scale);
+  stack.rotation.set(p ? -1.16 - 0.14 * turn : 0.08 - 0.11 * sweep,
+    p ? 0.19 - 0.34 * sweep : 1.03 + 0.27 * turn, 0, "YXZ");
+
+  layers.forEach(({ page, slab, face, edge, active }, i) => {
+    const lit = Math.exp(-(((wave - i) * 1.85) ** 2));
+    active.visible = lit > 0.01;
+    active.material.opacity = 0.96 * lit;
+    page.position.z = (i - 2.5) * spread * 2;
+    slab.scale.set(6.4, 5, 0.138);
+    slab.material.color.set(paper).lerp(new THREE.Color(gold), lit);
+    slab.material.opacity = 0.18 + 0.43 * lit;
+    face.position.z = 0.073;
+    face.material.opacity = 0.72 + 0.26 * lit;
+    face.material.color.setScalar(0.68 + 0.78 * lit);
+    edge.material.color.set(paper).lerp(new THREE.Color(gold), lit);
+    edge.material.opacity = 0.61 + 0.39 * lit;
+  });
+
+  signals.rotation.z = p ? -Math.PI / 2 : 0;
+  signals.scale.set(1, p ? 1.28 : 1, spread);
+  strands.forEach(({ path, track, tail, dot }, i) => {
+    const f = clamp((wave + 0.18 * Math.sin(i * 3.4)) / 5);
+    const end = Math.floor(f * 100), start = Math.max(0, end - 10);
+    track.geometry.setDrawRange(0, end * 36);
+    tail.geometry.setDrawRange(start * 36, (end - start) * 36);
+    dot.position.copy(path.getPointAt(f));
+    const radius = (i === 10 ? 0.098 : 0.056) + 0.016 * Math.cos(2 * Math.PI * f * 5);
+    dot.scale.setScalar(radius).divide(signals.scale);
+  });
+
+  // Animate emerald residual skip arcs curving above the hidden slabs
+  skipArcs.forEach(({ curve, tube, arrow, pulse, fromLayer }, idx) => {
+    const f = ramp(0.28 + idx * 0.14, 0.46 + idx * 0.14, u);
+    tube.visible = arrow.visible = pulse.visible = f > 0.01;
+    if (!tube.visible) return;
+    tube.geometry.setDrawRange(0, Math.floor(f * 64) * 10 * 6);
+    const pt = curve.getPointAt(f);
+    const tan = curve.getTangentAt(f);
+    arrow.position.copy(pt);
+    arrow.quaternion.setFromUnitVectors(V(0, 1, 0), tan);
+    const phase = ((u * 2.4 + idx * 0.4) % 1) * f;
+    pulse.position.copy(curve.getPointAt(phase));
+    pulse.scale.setScalar(0.10).divide(signals.scale);
+  });
+
+  expose();
+  heading("Residual MLP · 127,687 weights");
+  const eqAlpha = ramp(0.32, 0.46, u);
+  const sumAlpha = ramp(0.62, 0.76, u);
+  label("112 → 224 → 224 → 224 → Q + 6 outcomes   (green skip paths: h + f(h))",
+    W / 2, s.bottom - (p ? 132 : 84), p ? 44 : 40, s.w - 28, green, eqAlpha, "equation");
+  label("25,312  +  50,400  +  50,400  +  1,575  =  127,687 trainable parameters",
+    W / 2, s.bottom - (p ? 58 : 30), p ? 46 : 44, s.w - 28, gold, sumAlpha, "explanation");
+}
+
+// ============================================================================
+// 2. 3D BEVELED STATE-ACTION CUBES + BRACKETED 112D VECTORS + LEVEL ARCS
+// ============================================================================
+const cubeWords = ["Hand", "Unseen", "Level 8", "Slot 14"];
+const cubeInks = [blue, "#D5DBE0", gold, green];
+const cubeVectors = [
+  [0.25, 0.50, 0.00, 0.12, 0.38],
+  [0.75, 0.50, 0.88, 0.62, 0.25],
+  [0.00, 0.00, 1.00, 0.50, 0.85],
+  [0.67, -0.33, 0.92, 0.15, 0.44],
+];
+const tokens = group();
+const bevel = new RoundedBoxGeometry(1, 1, 1, 2, 0.028);
+const cubes = cubeWords.map((_, i) => {
+  const body = add(tokens, bevel, solid(cubeInks[i], satin));
+  const front = add(body, plane, basic({ color: cubeInks[i], map: enamel }));
+  front.scale.set(0.957, 0.957, 1);
+  front.position.z = 0.501;
+  const ticks = cubeVectors[i].map((_, j) => {
+    const tick = add(body, plane, basic({ color: cubeInks[i] }));
+    tick.scale.x = 0.148;
+    tick.position.set(0.17 * (j - 2), -0.385, 0.504);
+    return tick;
+  });
+  return { body, front, ticks };
+});
+
+function scanPulse(t, i, r) {
+  return Math.exp(-(((t - (T.introEnd + 2.2)) * 2.2 - r - i * 0.54) ** 2) * 1.6);
+}
+function drawVectorCol(i, x, startY, bottom, pitch, t, exit) {
+  const p = st.isPortrait;
+  const arrive = stagger(t, i, T.introEnd + 0.7, 0.16, 0.75);
+  const a = arrive * (1 - exit);
+  if (a <= 0.005) return;
+  const y = (p ? 810 : 582) - 24 * (1 - arrive) + 22 * exit;
+  const half = pitch * (p ? 0.39 : 0.27);
+  const tip = lerp(startY, y - 19, arrive);
+  stroke([[x, startY], [x, tip]], cubeInks[i], 3, a);
+  stroke([[x - 10, tip - 15], [x, tip], [x + 10, tip - 15]], cubeInks[i], 3, a * arrive);
+  for (const side of [-1, 1]) {
+    const outer = x + half * side, inner = outer - (p ? 16 : 20) * side;
+    stroke([[inner, y], [outer, y], [outer, bottom], [inner, bottom]], paper, 4, a);
+  }
+  const rowH = (bottom - y) / 6;
+  for (let r = 0; r < 6; r++) {
+    const fade = stagger(t, r, T.introEnd + 1.0 + i * 0.14, 0.10, 0.36) * (1 - exit);
+    const cy = y + rowH * (r + 0.5);
+    if (r === 4) {
+      ctx.save();
+      ctx.globalAlpha = fade;
+      ctx.fillStyle = paper;
+      for (const offset of [-1, 0, 1]) {
+        ctx.beginPath();
+        ctx.arc(x, cy + offset * (p ? 16 : 12), p ? 3.4 : 2.7, 0, 2 * Math.PI);
+        ctx.fill();
+      }
+      ctx.restore();
+      continue;
+    }
+    const v = cubeVectors[i][Math.min(4, r)];
+    const light = scanPulse(t, i, r);
+    const valStr = (v < 0 ? "−" : "+") + Math.abs(v).toFixed(2);
+    const ink = new THREE.Color(v < 0 ? "#FF9085" : "#81DBCF");
+    ink.lerp(new THREE.Color(gold), light);
+    label(valStr, x, cy, (p ? 54 : 45) + light * 5, 2 * half - 28, ink.getStyle(), fade, "component");
+  }
+}
+
+const connections = group();
+const tilt = 0.205;
+const tokenSize = (p) => (p ? 0.78 : 0.65);
+function buildLevelArcs(p) {
+  const paths = [];
+  const top = 0.44 * tokenSize(p);
+  const y = top * Math.cos(tilt), z = top * Math.sin(tilt);
+  for (let dest = 1; dest < 4; dest++) {
+    for (let src = 0; src < dest; src++) {
+      for (let head = 0; head < 3; head++) {
+        // Focus glowing gold-to-green arc from Level 8 (idx 2) -> Slot 14 (idx 3) AND Hand (0) -> Slot 14 (3)
+        const focus = src === 2 && dest === 3 && head === 1;
+        const lane = head - 1;
+        const h = (focus ? 2.45 : 0.53 + 0.46 * (dest - src) + lane * 0.14) * (p ? 1.44 : 0.46);
+        const x0 = src - 1.5 + (focus ? 0 : 0.09 * (dest - 2) + lane * 0.048);
+        const x1 = dest - 1.5 + 0.11 * (src - 1) + lane * 0.048;
+        const curve = new THREE.CubicBezierCurve3(
+          V(x0, y - lane * 0.018, z + lane * 0.09), V(x0, h * 1.28, z + lane * 0.53),
+          V(x1, h * 1.28, z + lane * 0.53), V(x1, y - lane * 0.018, z + lane * 0.09)
+        );
+        const ink = focus ? gold : [blue, green, red][head];
+        const radius = (focus ? 0.018 : 0.005 + 0.001 * head) * (p ? 1.54 : 1);
+        const tubeGeo = new THREE.TubeGeometry(curve, 112, radius, 8, false);
+        if (focus) {
+          const colors = [];
+          for (let j = 0; j <= 112; j++) {
+            const c = new THREE.Color(gold).lerp(new THREE.Color(green), ramp(0.15, 0.78, j / 112));
+            for (let k = 0; k <= 8; k++) colors.push(c.r, c.g, c.b);
+          }
+          tubeGeo.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+        }
+        const tube = add(connections, tubeGeo, basic({
+          color: focus ? 0xffffff : ink, vertexColors: focus, transparent: true, depthWrite: false,
+        }));
+        const pulse = add(connections, sphere, basic({ color: focus ? paper : ink }));
+        pulse.scale.setScalar(radius * 2.3);
+        tube.renderOrder = focus ? 2 : 1;
+        const arrow = focus ? add(connections, new THREE.ConeGeometry(radius * 3.6, radius * 7, 24), basic({ color: green })) : null;
+        const start = focus ? T.vecEnd + 2.4 : T.vecEnd + 0.4 + dest * 0.18 + head * 0.1 + src * 0.12;
+        paths.push({ tube, pulse, arrow, curve, radius, start });
+      }
+    }
+  }
+  return paths;
+}
+const arcSets = [buildLevelArcs(false), buildLevelArcs(true)];
+function traceLevelArcs(t, p, focus) {
+  arcSets.forEach((set, idx) => {
+    for (const { tube, pulse, arrow, curve, start, radius } of set) {
+      const f = ramp(start, start + (arrow ? 1.45 : 1.0), t);
+      tube.visible = pulse.visible = Boolean(idx) === p && f > 0;
+      if (arrow) arrow.visible = tube.visible && f > 0.07;
+      if (!tube.visible) continue;
+      const head = arrow?.visible ? 3.5 * radius / curve.getLength() : 0;
+      tube.geometry.setDrawRange(0, Math.floor((f - head) * 112) * 8 * 6);
+      tube.material.opacity = arrow ? 1 : 0.62 - 0.38 * focus;
+      const phase = arrow ? ((t - start) / 1.45) % 1 : ((t - start) * 0.62 + start * 0.4) % 1;
+      pulse.position.copy(curve.getPointAt(phase * f));
+      pulse.visible = arrow ? f === 1 && phase < 0.95 : focus < 0.65;
+      if (arrow?.visible) {
+        const tangent = curve.getTangentAt(f);
+        arrow.position.copy(curve.getPointAt(f)).addScaledVector(tangent, -radius * 3.5);
+        arrow.quaternion.setFromUnitVectors(V(0, 1, 0), tangent);
+        arrow.material.color.set(gold).lerp(new THREE.Color(green), ramp(0.15, 0.78, f));
+      }
+    }
+  });
+}
+
+function tokenShot(t) {
+  const { isPortrait: p, safe: s, W } = st;
+  const exit = ramp(T.vecEnd - 0.85, T.vecEnd - 0.15, t);
+  const move = ramp(T.vecEnd - 0.35, T.vecEnd + 1.05, t);
+  const focus = ramp(T.vecEnd + 2.2, T.vecEnd + 4.1, t);
+  const orbit = ramp(T.introEnd, T.vecEnd - 0.4, t) - ramp(T.vecEnd + 0.8, T.invEnd - 0.8, t);
+  const pitch = s.w * (p ? 0.235 : 0.229) * (0.97 + 0.043 * orbit + 0.05 * focus);
+  const y = lerp(p ? 536 : 352, p ? 1228 : 728, move);
+  lens(W / 2 + (p ? 6 : 20) * (1 - 2 * orbit), y, 12 - 1.65 * orbit + 1.3 * move, pitch);
+  tokens.rotation.y = 0.10 - 0.20 * orbit;
+  connections.rotation.y = tokens.rotation.y;
+
+  cubes.forEach(({ body, front, ticks }, i) => {
+    const drop = stagger(t, i, T.introEnd + 0.05, 0.12, 0.75);
+    const side = tokenSize(p) * (0.63 + 0.37 * drop);
+    body.position.set(i - 1.5, 0.07 * (1 - drop), 0);
+    body.rotation.set(tilt + (1 - move) * 0.06 * Math.sin(t + i),
+      -0.25 + 0.07 * Math.sin(t * 1.1 + i) + 0.55 * (1 - drop), 0);
+    body.scale.set(side, side * 0.88, side * 0.77);
+    const receive = i === 3 ? Math.exp(-(((t - (T.vecEnd + 3.85)) * 3.8) ** 2)) : 0;
+    const gain = i === 2 || i === 3 ? 1 + 0.55 * focus + 1.35 * receive : 1 - 0.58 * focus;
+    front.material.color.set(cubeInks[i]).multiplyScalar(0.09 * gain);
+    body.material.color.set(cubeInks[i]).multiplyScalar(0.76 * Math.min(1, gain));
+    ticks.forEach((tick, r) => {
+      const light = scanPulse(t, i, r === 4 ? 5 : r);
+      tick.material.color.set(cubeInks[i]).lerp(new THREE.Color(gold), light);
+      tick.scale.y = 0.014 + 0.012 * Math.abs(cubeVectors[i][r]) + 0.022 * light;
+    });
+  });
+
+  traceLevelArcs(t, p, focus);
+  expose();
+  heading("112-dim state-action vector", 1 - exit);
+  heading("Level-invariant encoding", ramp(T.vecEnd + 0.1, T.vecEnd + 0.85, t));
+
+  const subWords = t < T.vecEnd ? ["Hand", "Unseen", "Level 8", "Play"] : cubeWords;
+  cubes.forEach(({ front }, i) => {
+    const pt = project(front.localToWorld(V(0, 0, 0)));
+    const ePts = [-0.5, 0.5].map((x) => project(front.localToWorld(V(x, 0, 0))).x);
+    const width = 1.72 * Math.min(pt.x - ePts[0], ePts[1] - pt.x);
+    const fade = stagger(t, i, T.introEnd + 0.15, 0.11, 0.5);
+    label(subWords[i], pt.x, pt.y, p ? 54 : 68, width, cubeInks[i], fade, "token");
+    drawVectorCol(i, pt.x, y + (p ? 124 : 162), s.bottom - (p ? 132 : 34), pitch, t, exit);
+  });
+
+  const capA = ramp(T.vecEnd + 3.0, T.vecEnd + 4.1, t);
+  label("Whichever rank is active always maps to Slot 14  ·  1 brain masters all 13 levels",
+    W / 2, s.bottom - (p ? 115 : 42), p ? 46 : 44, s.w - 30, gold, capA, "explanation");
+}
+
+// ============================================================================
+// 3. ACT 5: 3D Q-VALUE TOWERS (Trick-1 Bomb Hallucination Collapse + Multi-Task Loss)
+// ============================================================================
+const extrapGroup = group();
+const extrapNames = ["Full House", "Straight", "Single 6", "Trick-1 Bomb"];
+const extrapTowers = extrapNames.map((_, i) => {
+  const col = [gold, blue, "#579AB8", red][i];
+  const tower = add(extrapGroup, box, solid(col, pigment));
+  outline(tower, i === 0 ? "#FFFAC2" : i === 3 ? "#FFB0A6" : "#99DFF7", 0.72);
+  return tower;
+});
+
+function extrapShot(t) {
+  const { isPortrait: p, safe: s, W } = st;
+  const u = clamp((t - T.mlpEnd) / (T.extrapEnd - T.mlpEnd));
+  const fix = ramp(0.46, 0.66, u); // Dramatic collapse when negative blunder samples arrive!
+  const pitch = s.w * (p ? 0.228 : 0.225);
+  const base = p ? 1340 : 778;
+  const horizon = p ? 390 : 120;
+  lens(W / 2, horizon, 15.5, pitch);
+
+  // Before fix: Trick-1 Bomb hallucinates +2.40! After fix: collapses to -2.85 (stub) while Full House wins (+0.28)
+  const rawHeights = [
+    lerp(0.32, 0.84, fix),
+    lerp(0.28, 0.56, fix),
+    lerp(0.22, 0.36, fix),
+    lerp(0.96, 0.08, fix),
+  ];
+  const qVals = [
+    lerp(0.11, 0.28, fix),
+    lerp(0.08, 0.16, fix),
+    lerp(0.04, 0.09, fix),
+    lerp(2.40, -2.85, fix),
+  ];
+
+  const yaw = -0.34 + 0.22 * u;
+  const maxPx = p ? 760 : 470;
+  extrapTowers.forEach((tower, i) => {
+    const hUnits = Math.max(0.08, rawHeights[i] * maxPx / pitch);
+    tower.scale.set(p ? 0.60 : 0.50, hUnits, 0.36);
+    tower.position.set(i - 1.5, (horizon - base) / pitch + hUnits / 2, 0);
+    tower.rotation.y = yaw;
+    if (i === 3) {
+      tower.material.color.set(red).lerp(new THREE.Color("#6B2420"), fix);
+    }
+  });
+
+  stroke([[s.left + 24, base], [s.right - 24, base]], paper, 2.5, 0.82);
+  expose();
+
+  heading(fix < 0.5 ? "Unseen-move hallucination" : "Corrected by negative blunder loss");
+  const lossA = ramp(0.50, 0.64, u);
+  if (lossA > 0.01) {
+    const ly = s.top + (p ? 206 : 138);
+    const sc = p ? 0.88 : 1.0;
+    const lx = W / 2;
+    const sym = (txt, dx, dy, sz, col = paper, stStyle = "italic") =>
+      st.drawText(txt, lx + dx * sc, ly + dy * sc, {
+        size: sz * sc, color: col, style: stStyle, family: serif, weight: 400,
+        align: "center", baseline: "middle", alpha: lossA, role: "equation", shadowColor: "#000", shadowBlur: 4,
+      });
+    sym("L", -360, -2, 48, gold);
+    sym("=", -318, 0, 44, paper, "normal");
+    sym("L", -268, -2, 46, blue);
+    sym("SmoothL1", -185, 13, 25, blue, "normal");
+    sym("+", -105, 0, 42, paper, "normal");
+    sym("0.50", -44, 0, 42, paper, "normal");
+    sym("L", 16, -2, 46, blue);
+    sym("CE", 50, 13, 25, blue, "normal");
+    sym("+", 98, 0, 42, paper, "normal");
+    sym("1.55", 160, 0, 42, paper, "normal");
+    sym("L", 220, -2, 46, green);
+    sym("ListNet", 282, 13, 25, green, "normal");
+  }
+
+  extrapTowers.forEach((tower, i) => {
+    const top = project(tower.localToWorld(V(0, 0.5, 0)));
+    const apex = project(tower.localToWorld(V(-0.5, 0.5, -0.5)));
+    const left = project(tower.localToWorld(V(-0.5, 0.5, 0.5)));
+    const right = project(tower.localToWorld(V(0.5, 0.5, 0.5)));
+    const q = qVals[i];
+    const qStr = (q >= 0 ? "+" : "−") + Math.abs(q).toFixed(2);
+    const col = i === 0 ? gold : i === 3 ? red : paper;
+    stroke([[left.x, left.y], [right.x, right.y]], i === 0 ? "#FFF4B3" : i === 3 ? "#FFA89E" : "#BEEBF7", 3, 0.9);
+    label(qStr, top.x, apex.y - (p ? 54 : 48), p ? 58 : 62, pitch * 0.88, col, 1, "probability");
+    label(extrapNames[i], top.x, base + (p ? 76 : 56), p ? 52 : 56, pitch * 0.90, col, 1, "candidate");
+    if (i === 0 && fix > 0.35) {
+      const ulY = base + (p ? 124 : 98), half = p ? 95 : 106;
+      stroke([[top.x - half, ulY], [top.x - half + 2 * half * ramp(0.58, 0.82, u), ulY]], gold, 4, fix);
+    }
+  });
+
+  const footText = fix < 0.5
+    ? "Without blunder examples, the network extrapolates wildly on Trick-1 bombs"
+    : "Negative self-play rollouts + ListNet ranking pull bad bombs down to −2.85";
+  label(footText, W / 2, s.bottom - (p ? 68 : 30), p ? 42 : 40, s.w - 32, fix < 0.5 ? red : green, 1, "explanation");
+}
+
+// ============================================================================
+// 4. ACT 6A: 3D 2v2 DUPLICATE ROTATING TABLE  &  6B: 200-GAME BENCHMARK TOWERS
+// ============================================================================
+const tableGroup = group();
+const tableDisk = add(tableGroup, new THREE.CylinderGeometry(2.35, 2.42, 0.14, 64), solid("#18212C", satin));
+const tableRim = add(tableGroup, new THREE.TorusGeometry(2.38, 0.035, 16, 80), basic({ color: "#8899AA" }));
+tableRim.rotation.x = Math.PI / 2;
+tableRim.position.y = 0.07;
+
+// 4 fixed dealt hand decks at N, S, E, W (never rotate — same 4 dealt hands!)
+const cardDecks = [
+  [0, -1.65], [0, 1.65], [1.65, 0], [-1.65, 0],
+].map(([cx, cz]) => {
+  const deck = add(tableGroup, bevel, solid("#D8DEE9", silver));
+  deck.scale.set(0.42, 0.18, 0.56);
+  deck.position.set(cx, 0.17, cz);
+  return deck;
+});
+
+// Rotating team rig: DanZero-v2 (cyan N-S) vs Baseline (coral E-W) -> rotates 90 deg around Y!
+const teamRig = group(tableGroup);
+const barBlue = add(teamRig, box, basic({ color: blue, transparent: true, opacity: 0.75 }));
+barBlue.scale.set(0.06, 0.04, 4.4); barBlue.position.y = 0.11;
+const barRed = add(teamRig, box, basic({ color: red, transparent: true, opacity: 0.75 }));
+barRed.scale.set(4.4, 0.04, 0.06); barRed.position.y = 0.11;
+
+const seats = [
+  { pos: [0, 0.34, -2.35], col: blue, tag: "DanZero" },
+  { pos: [0, 0.34, 2.35], col: blue, tag: "DanZero" },
+  { pos: [2.35, 0.34, 0], col: red, tag: "Baseline" },
+  { pos: [-2.35, 0.34, 0], col: red, tag: "Baseline" },
+].map(({ pos, col, tag }) => {
+  const cube = add(teamRig, bevel, solid(col, satin));
+  cube.scale.set(0.58, 0.52, 0.58);
+  cube.position.set(...pos);
+  outline(cube, paper, 0.45);
+  return { cube, col, tag };
+});
+
+// 6B: 200-Game Duplicate Benchmark 3D Towers
+const benchGroup = group();
+const benchSpecs = [
+  { name: "vs Greedy AI", pct: 98.5, sub: "+3.79 levels · 93% double wins", col: green },
+  { name: "vs Strong Heuristic", pct: 51.0, sub: "+0.06 levels · < 0.2 ms/move", col: blue },
+];
+const benchTowers = benchSpecs.map((b) => {
+  const tower = add(benchGroup, box, solid(b.col, pigment));
+  outline(tower, b.col === green ? "#D8FFC4" : "#B8EEFF", 0.75);
+  return tower;
+});
+
+function duplicateShot(t) {
+  const { isPortrait: p, safe: s, W, H } = st;
+  const isBench = t >= T.dupMid;
+  tableGroup.visible = !isBench;
+  benchGroup.visible = isBench;
+
+  if (!isBench) {
+    const u = clamp((t - T.extrapEnd) / (T.dupMid - T.extrapEnd));
+    const swap = ramp(0.42, 0.72, u);
+    const pitch = s.w * (p ? 0.155 : 0.108);
+    lens(W / 2, H * (p ? 0.52 : 0.54), 16, pitch);
+    tableGroup.rotation.set(0.66 - 0.05 * Math.sin(u * Math.PI), 0.22 * (1 - 2 * u), 0);
+    teamRig.rotation.y = swap * (Math.PI / 2);
+
+    expose();
+    heading("2v2 duplicate head-to-head");
+    const sub = swap < 0.5
+      ? "Game 1:  DanZero-v2 (North + South)  vs  Baseline (East + West)"
+      : "Game 2:  Exact same 4 hands — teams rotate 90° so card luck cancels out";
+    label(sub, W / 2, s.bottom - (p ? 102 : 44), p ? 44 : 42, s.w - 30, swap < 0.5 ? blue : gold, 1, "explanation");
+
+    // Project clean non-overlapping seat badges above each 3D plinth
+    seats.forEach(({ cube, col, tag }, idx) => {
+      if (idx === 1 || idx === 3) return; // Label 1 representative of each 2-player team cleanly to avoid crowding
+      const wp = cube.localToWorld(V(0, 0.9, 0));
+      const pt = project(wp);
+      label(tag, pt.x, pt.y - 18, p ? 42 : 40, 240, col, 1, "label");
+    });
+  } else {
+    const u = clamp((t - T.dupMid) / (T.dupEnd - T.dupMid));
+    const grow = ramp(0.03, 0.42, u);
+    const pitch = s.w * (p ? 0.26 : 0.19);
+    const base = p ? 1320 : 776;
+    const horizon = p ? 390 : 128;
+    const maxPx = p ? 740 : 480;
+    lens(W / 2, horizon, 14, pitch);
+
+    const y50 = base - 0.50 * maxPx;
+    stroke([[s.left + 32, base], [s.right - 32, base]], paper, 2.5, 0.82);
+    stroke([[s.left + 32, y50], [s.right - 32, y50]], gold, 2.2, 0.65, [10, 8]);
+
+    benchTowers.forEach((tower, i) => {
+      const frac = (benchSpecs[i].pct / 100) * grow;
+      const hUnits = Math.max(0.06, frac * maxPx / pitch);
+      tower.scale.set(p ? 0.72 : 0.66, hUnits, 0.42);
+      tower.position.set(i === 0 ? -0.95 : 0.95, (horizon - base) / pitch + hUnits / 2, 0);
+      tower.rotation.y = -0.26 + 0.18 * u;
+    });
+
+    expose();
+    heading("200-game duplicate results");
+    label("50% parity", s.right - (p ? 120 : 130), y50 - 26, p ? 36 : 34, 220, gold, 0.92, "label");
+
+    benchTowers.forEach((tower, i) => {
+      const b = benchSpecs[i];
+      const top = project(tower.localToWorld(V(0, 0.5, 0)));
+      const apex = project(tower.localToWorld(V(-0.5, 0.5, -0.5)));
+      label((b.pct * grow).toFixed(1) + "%", top.x, apex.y - (p ? 54 : 48), p ? 68 : 72, 340, b.col, 1, "probability");
+      label(b.name, top.x, base + (p ? 74 : 56), p ? 56 : 58, 460, paper, 1, "candidate");
+      label(b.sub, top.x, base + (p ? 132 : 108), p ? 36 : 34, 520, muted, ramp(0.20, 0.42, u), "explanation");
+    });
+  }
+}
+
+// ============================================================================
+// MAIN DETERMINISTIC FRAME LOOP (Pure function of t)
+// ============================================================================
+st.start((t) => {
+  const { W, H } = st;
+  const wash = ctx.createRadialGradient(W * 0.42, H * 0.48, 0, W / 2, H / 2, Math.max(W, H) * 0.62);
+  wash.addColorStop(0, "#101010");
+  wash.addColorStop(0.55, "#080808");
+  wash.addColorStop(1, "#020202");
+  ctx.fillStyle = wash;
+  ctx.fillRect(0, 0, W, H);
+
+  key.position.set(-5 + 2.2 * Math.sin(0.95 * t), 5.5, 5);
+  rim.position.set(4.5, 1.9 + 1.55 * Math.sin(1.25 * t), -4.6);
+
+  const inBookend = t < T.introEnd || t >= T.dupEnd;
+  const inTokens = t >= T.introEnd && t < T.invEnd;
+  const inMlp = t >= T.invEnd && t < T.mlpEnd;
+  const inExtrap = t >= T.mlpEnd && t < T.extrapEnd;
+  const inDup = t >= T.extrapEnd && t < T.dupEnd;
+
+  stack.visible = inBookend || inMlp;
+  signals.visible = inMlp;
+  leaves.forEach(({ sheet }) => { sheet.visible = inBookend; });
+  tokens.visible = connections.visible = inTokens;
+  extrapGroup.visible = inExtrap;
+  tableGroup.visible = inDup && t < T.dupMid;
+  benchGroup.visible = inDup && t >= T.dupMid;
+
+  if (inTokens) tokenShot(t);
+  else if (inMlp) layerShot(t);
+  else if (inExtrap) extrapShot(t);
+  else if (inDup) duplicateShot(t);
+  else bookend(t, t >= T.dupEnd);
+});
+</script>
+</body>
+</html>

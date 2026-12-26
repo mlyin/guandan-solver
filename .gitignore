@@ -1,0 +1,20 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+.env
+.env.*
+
+# Python & ML build caches
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+
+# Large video render caches & local ONNX voice weights
+video/build/
+video/build_manim/
+video/media/
+video/models/
+video/*.mp4
