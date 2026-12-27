@@ -44,6 +44,14 @@ class Combo:
     flush_suit: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class PlayRecord:
+    seat: int
+    combo: Optional[Combo]
+    trick_number: int
+    remaining_after: int
+
+
 def is_wild(card: Card, level: int) -> bool:
     return card[2] == "H" and card[1] == level
 
@@ -356,11 +364,13 @@ class HandSimulator:
         self.rng.shuffle(deck)
         self.hands: List[List[Card]] = [deck[i::4] for i in range(4)]
         self.current_turn: int = self.rng.randint(0, 3)
+        self.trick_number: int = 1
         self.last_combo: Optional[Combo] = None
         self.last_combo_seat: Optional[int] = None
         self.consecutive_passes: int = 0
         self.finish_order: List[int] = []
         self.played_cards: List[Card] = []
+        self.history: List[PlayRecord] = []
         self.done: bool = False
         self.winner_team: Optional[int] = None
         self.win_type: Optional[str] = None
@@ -369,6 +379,7 @@ class HandSimulator:
         seat = self.current_turn
         if action is None:
             self.consecutive_passes += 1
+            self.history.append(PlayRecord(seat, None, self.trick_number, len(self.hands[seat])))
         else:
             used = {c[0] for c in action.cards}
             self.hands[seat] = [c for c in self.hands[seat] if c[0] not in used]
@@ -376,6 +387,7 @@ class HandSimulator:
             self.last_combo = action
             self.last_combo_seat = seat
             self.consecutive_passes = 0
+            self.history.append(PlayRecord(seat, action, self.trick_number, len(self.hands[seat])))
             if not self.hands[seat] and seat not in self.finish_order:
                 self.finish_order.append(seat)
 
@@ -401,6 +413,7 @@ class HandSimulator:
                 assert w is not None
                 leader = w if len(self.hands[w]) > 0 else (w + 2) % 4
                 self.current_turn = leader
+                self.trick_number += 1
                 self.last_combo = None
                 self.last_combo_seat = None
                 self.consecutive_passes = 0
@@ -408,6 +421,7 @@ class HandSimulator:
             if len(self.hands[cand]) > 0:
                 if cand == self.last_combo_seat:
                     self.current_turn = cand
+                    self.trick_number += 1
                     self.last_combo = None
                     self.last_combo_seat = None
                     self.consecutive_passes = 0
@@ -421,6 +435,7 @@ class HandSimulator:
         w = self.last_combo_seat
         assert w is not None
         self.current_turn = w if len(self.hands[w]) > 0 else (w + 2) % 4
+        self.trick_number += 1
         self.last_combo = None
         self.last_combo_seat = None
         self.consecutive_passes = 0

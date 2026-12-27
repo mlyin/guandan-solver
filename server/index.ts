@@ -10,6 +10,7 @@ import {
   Combo,
   LevelRank,
   PAGAT_MAIN_RULES,
+  PlayRecord,
   RulesConfig,
   Seat,
 } from '../shared/types.js';
@@ -141,6 +142,7 @@ app.post('/api/solve', (req, res) => {
       lastComboSeat?: Seat | null;
       playedCards?: Card[];
       finishOrder?: Seat[];
+      history?: PlayRecord[];
       rules?: Partial<RulesConfig>;
       rollouts?: number;
       userCandidate?: Combo | null;
@@ -171,6 +173,7 @@ app.post('/api/solve', (req, res) => {
       lastComboSeat: body.lastComboSeat ?? null,
       playedCards: body.playedCards ?? [],
       finishOrder: body.finishOrder ?? [],
+      history: body.history,
       rules: { ...PAGAT_MAIN_RULES, ...(body.rules ?? {}) },
       rollouts,
       topKForRollouts: 6,

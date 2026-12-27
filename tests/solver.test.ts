@@ -17,11 +17,11 @@ import {
 
 const weightsPath = path.resolve(process.cwd(), 'shared/ml/weights.json');
 
-describe('PyTorch DanZero-v2 ML Solver, Card Counter & Move Grader', () => {
-  it('loads trained 112D PyTorch weights, evaluates moves, and grades user candidate plays', () => {
+describe('PyTorch DanZero-v3 ML Solver, Card Counter & Move Grader', () => {
+  it('loads trained 128D PyTorch weights, evaluates moves, and grades user candidate plays', () => {
     expect(fs.existsSync(weightsPath)).toBe(true);
     const weights = JSON.parse(fs.readFileSync(weightsPath, 'utf-8')) as ModelWeightsFile;
-    expect(weights.inputDim).toBe(112);
+    expect(weights.inputDim).toBe(128);
     expect(weights.trainedEpisodes).toBeGreaterThan(900);
     expect(weights.benchmark.winRateVsGreedy).toBeGreaterThan(0.85);
 

@@ -5,6 +5,7 @@ import {
   HandPartition,
   LevelRank,
   PAGAT_MAIN_RULES,
+  PlayRecord,
   RulesConfig,
   Seat,
 } from '../types.js';
@@ -17,7 +18,7 @@ import {
 } from '../rules.js';
 import { partitionHand } from '../partition.js';
 
-export const FEATURE_DIM = 112;
+export const FEATURE_DIM = 128;
 
 const ORDINARY_TYPES: ComboType[] = [
   'SINGLE',
@@ -29,6 +30,15 @@ const ORDINARY_TYPES: ComboType[] = [
   'PLATE',
 ];
 
+export interface PassBeliefs {
+  /** Minimum opponent non-bomb single primaryRank passed by each seat (16 = no pass observed / neutral) */
+  passedSingleRank: [number, number, number, number];
+  /** Minimum opponent non-bomb pair primaryRank passed by each seat (16 = no pass observed / neutral) */
+  passedPairRank: [number, number, number, number];
+  /** True if seat currently has 2 cards and passed an opponent's non-bomb single while at 2 cards */
+  likelyPair2: [boolean, boolean, boolean, boolean];
+}
+
 export interface FeatureContext {
   seat: Seat;
   hand: Card[];
@@ -38,13 +48,92 @@ export interface FeatureContext {
   lastComboSeat: Seat | null;
   playedCards: Card[];
   finishOrder: Seat[];
+  /** Optional play history of the current hand for Block I pass-history belief signals (120..127) */
+  history?: PlayRecord[];
+  /** Optional precomputed pass beliefs (avoids rescanning history across candidate actions) */
+  passBeliefs?: PassBeliefs;
   rules?: RulesConfig;
   /** Optional precomputed hand partition before action (saves redundant work) */
   beforePartition?: HandPartition;
 }
 
 /**
- * Compute the 112-dimensional state-action feature vector (DanZero-v2).
+ * Compute continuous bomb power and maximum bomb tier from a hand partition.
+ * Uses exact binary-representable weights (1.0 + 0.625 * (tier - 1)) so TypeScript and Python
+ * produce bit-identical Float32 features:
+ *   Tier 1 (4-Bomb)=1.0, Tier 2 (5-Bomb)=1.625, Tier 3 (Straight Flush)=2.25,
+ *   Tier 4 (6-Bomb)=2.875, ..., Tier 9 (Four Jokers)=6.0.
+ */
+export function computePartitionBombStats(part: HandPartition): {
+  bombPower: number;
+  maxBombTier: number;
+} {
+  let bombPower = 0;
+  let maxBombTier = 0;
+  for (const g of part.groups) {
+    if (g.bombTier > 0) {
+      bombPower += 1.0 + 0.625 * (g.bombTier - 1);
+      if (g.bombTier > maxBombTier) {
+        maxBombTier = g.bombTier;
+      }
+    }
+  }
+  return { bombPower, maxBombTier };
+}
+
+/**
+ * Extract per-seat pass-history belief signals from play history.
+ * Defaults cleanly to neutral values (ceilings = 16, likelyPair2 = false) when history is omitted or empty.
+ */
+export function extractPassBeliefs(
+  history: PlayRecord[] | undefined,
+  handCounts: [number, number, number, number]
+): PassBeliefs {
+  const passedSingleRank: [number, number, number, number] = [16, 16, 16, 16];
+  const passedPairRank: [number, number, number, number] = [16, 16, 16, 16];
+  const likelyPair2: [boolean, boolean, boolean, boolean] = [false, false, false, false];
+
+  if (!history || history.length === 0) {
+    return { passedSingleRank, passedPairRank, likelyPair2 };
+  }
+
+  let activeCombo: Combo | null = null;
+  let activeSeat: Seat | null = null;
+  let activeTrick = -1;
+
+  for (const rec of history) {
+    if (rec.trickNumber !== activeTrick) {
+      activeCombo = null;
+      activeSeat = null;
+      activeTrick = rec.trickNumber;
+    }
+    if (rec.combo !== null) {
+      activeCombo = rec.combo;
+      activeSeat = rec.seat;
+    } else if (activeCombo !== null && activeSeat !== null) {
+      const yieldedToPartner = (rec.seat % 2) === (activeSeat % 2);
+      if (!yieldedToPartner && activeCombo.bombTier === 0) {
+        if (activeCombo.type === 'SINGLE') {
+          if (activeCombo.primaryRank < passedSingleRank[rec.seat]) {
+            passedSingleRank[rec.seat] = activeCombo.primaryRank;
+          }
+          if (handCounts[rec.seat] === 2 && rec.remainingAfter === 2) {
+            likelyPair2[rec.seat] = true;
+          }
+        } else if (activeCombo.type === 'PAIR') {
+          if (activeCombo.primaryRank < passedPairRank[rec.seat]) {
+            passedPairRank[rec.seat] = activeCombo.primaryRank;
+          }
+        }
+      }
+    }
+  }
+
+  return { passedSingleRank, passedPairRank, likelyPair2 };
+}
+
+/**
+ * Compute the 128-dimensional state-action feature vector (DanZero-v3).
  * Kept 1:1 identical with `ml/features.py` so PyTorch-trained weights
  * produce exact matching scores in TypeScript/Browser.
  */
@@ -250,6 +339,70 @@ export function extractStateActionFeatures(
   f[109] = isPass && !lastByPartner && minOpp <= 3 ? 1 : 0;
   f[110] = !isPass && isLeading && action.bombTier === 0 && action.primaryRank === 14 && myCnt <= 6 ? 1 : 0;
   f[111] = !isPass && after.turns <= 2 && after.controlCount >= 1 ? 1 : 0;
+
+  // --- Block I (112..127): DanZero-v3 Bomb-Tier Power, Seat-Order Blocking & Pass-History Beliefs ---
+  const beforeBomb = computePartitionBombStats(before);
+  const afterBomb = computePartitionBombStats(after);
+  f[112] = beforeBomb.bombPower / 8.0;
+  f[113] = afterBomb.bombPower / 8.0;
+  f[114] = beforeBomb.maxBombTier / 9.0;
+  f[115] = afterBomb.maxBombTier / 9.0;
+  f[116] = !isPass && action.bombTier === 0 && afterBomb.bombPower < beforeBomb.bombPower - 1e-4 ? 1 : 0;
+
+  let rightOppLeadDanger = false;
+  let safePartnerFeed = false;
+  let blockingLead = false;
+  if (!isPass && isLeading && action.bombTier === 0) {
+    const aLen = action.cards.length;
+    if (!empties) {
+      if (rightCnt === 1 && action.type === 'SINGLE' && action.primaryRank <= 13) {
+        rightOppLeadDanger = true;
+      } else if (rightCnt === 2 && action.type === 'PAIR' && action.primaryRank <= 12) {
+        rightOppLeadDanger = true;
+      } else if (rightCnt === 3 && action.type === 'TRIPLE' && action.primaryRank <= 11) {
+        rightOppLeadDanger = true;
+      } else if (rightCnt === 5 && aLen === 5 && action.primaryRank <= 10) {
+        rightOppLeadDanger = true;
+      }
+
+      if (rightCnt === 1 && (aLen >= 2 || action.primaryRank >= 14)) {
+        blockingLead = true;
+      } else if (rightCnt === 2 && (aLen >= 3 || action.type === 'SINGLE')) {
+        blockingLead = true;
+      } else if (rightCnt === 3 && (aLen >= 4 || (action.type !== 'TRIPLE' && action.primaryRank >= 12))) {
+        blockingLead = true;
+      } else if (rightCnt === 4 && aLen >= 5) {
+        blockingLead = true;
+      } else if (rightCnt === 5 && (aLen >= 6 || (aLen !== 5 && action.primaryRank >= 10))) {
+        blockingLead = true;
+      }
+    }
+
+    const rightOppThreatens = rightCnt > 0 && ((aLen === 1 && rightCnt <= 2) || rightCnt === aLen);
+    if (
+      partnerCnt > 0 &&
+      partnerCnt <= 3 &&
+      aLen === partnerCnt &&
+      action.primaryRank <= 10 &&
+      !rightOppThreatens
+    ) {
+      safePartnerFeed = true;
+    }
+  }
+
+  f[117] = rightOppLeadDanger ? 1 : 0;
+  f[118] = safePartnerFeed ? 1 : 0;
+  f[119] = blockingLead ? 1 : 0;
+
+  const beliefs = ctx.passBeliefs ?? extractPassBeliefs(ctx.history, handCounts);
+  f[120] = beliefs.passedSingleRank[rightOpp] / 16.0;
+  f[121] = beliefs.passedSingleRank[leftOpp] / 16.0;
+  f[122] = beliefs.passedSingleRank[pSeat] / 16.0;
+  f[123] = beliefs.passedPairRank[rightOpp] / 16.0;
+  f[124] = beliefs.passedPairRank[leftOpp] / 16.0;
+  f[125] = beliefs.likelyPair2[rightOpp] ? 1 : 0;
+  f[126] = beliefs.likelyPair2[leftOpp] ? 1 : 0;
+  f[127] = beliefs.likelyPair2[pSeat] ? 1 : 0;
 
   return f;
 }

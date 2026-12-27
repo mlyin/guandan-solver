@@ -19,6 +19,7 @@ import {
   ComboType,
   LevelRank,
   PAGAT_MAIN_RULES,
+  PlayRecord,
   Seat,
   SolverResponse,
   Suit,
@@ -52,6 +53,7 @@ interface StrategyCalculatorProps {
     lastComboSeat: Seat | null;
     playedCards: Card[];
     finishOrder: Seat[];
+    history?: PlayRecord[];
   } | null;
   onClearImport?: () => void;
 }
@@ -162,6 +164,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
     return sortHand(shuffleCards(createDeck()).slice(0, 27), 2);
   });
   const [playedCards, setPlayedCards] = useState<Card[]>(importedContext?.playedCards ?? []);
+  const [history, setHistory] = useState<PlayRecord[]>(importedContext?.history ?? []);
   const [testSelectedIds, setTestSelectedIds] = useState<Set<number>>(new Set());
   const [testPass, setTestPass] = useState<boolean>(false);
   const [quickInput, setQuickInput] = useState('');
@@ -201,6 +204,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
       setLevel(importedContext.level);
       setHand(sortHand(importedContext.hand, importedContext.level));
       setPlayedCards(importedContext.playedCards ?? []);
+      setHistory(importedContext.history ?? []);
       setTestSelectedIds(new Set());
       setTestPass(false);
       setIsLeading(!importedContext.lastCombo);
@@ -274,6 +278,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
     const dealt = sortHand(shuffleCards(createDeck()).slice(0, 27), level);
     setHand(dealt);
     setPlayedCards([]);
+    setHistory([]);
     setTestSelectedIds(new Set());
     setTestPass(false);
     setIsLeading(true);
@@ -301,6 +306,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
     setLevel(p.level);
     setHand(sortHand(parsedHand, p.level));
     setPlayedCards(uniquePlayed);
+    setHistory([]);
     setIsLeading(p.isLeading);
     if (p.targetType) setTargetType(p.targetType);
     if (p.targetRank) setTargetRank(p.targetRank);
@@ -323,6 +329,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
     setError(null);
     setHand(sortHand(parsed.slice(0, 27), level));
     setPlayedCards([]);
+    setHistory([]);
     setTestSelectedIds(new Set());
     setResult(null);
     setTributeResult(null);
@@ -396,6 +403,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
           lastComboSeat,
           playedCards,
           finishOrder: [],
+          history,
           rules: PAGAT_MAIN_RULES,
           rollouts,
         };
@@ -413,6 +421,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
             lastComboSeat,
             playedCards,
             finishOrder: [],
+            history,
             rules: PAGAT_MAIN_RULES,
             rollouts,
             userCandidate: userCandidateCombo,
@@ -487,7 +496,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
         <div>
           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-widest text-cyan-300">
             <Brain className="w-4 h-4" />
-            DanZero-v2 112D PyTorch RL + Determinized IS-MCTS
+            DanZero-v3 128D PyTorch RL + Bayesian CRN IS-MCTS &amp; Endgame Solver
           </div>
           <h1 className="font-display text-2xl font-bold text-amber-100 mt-0.5">
             Guan Dan ML Strategy Calculator
@@ -560,6 +569,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
                   onClick={() => {
                     setHand([]);
                     setPlayedCards([]);
+                    setHistory([]);
                     setTestSelectedIds(new Set());
                     setResult(null);
                     setTributeResult(null);
@@ -967,7 +977,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
             {loading ? (
               <>
                 <RotateCcw className="w-4 h-4 animate-spin" />
-                Running DanZero-v2 Q-Network &amp; Determinized Rollouts...
+                Running DanZero-v3 Q-Network, Bayesian Beliefs &amp; Endgame Solver...
               </>
             ) : (
               <>
@@ -1272,7 +1282,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
               <Brain className="w-10 h-10 text-amber-400/70 mx-auto" />
               <h3 className="text-base font-bold text-amber-100">Ready to Analyze Your Hand</h3>
               <p className="text-xs text-stone-300/80 max-w-sm mx-auto">
-                Click a <strong className="text-amber-300">Pagat Puzzle</strong> above, build your own hand, or select cards in <strong className="text-cyan-300">Test My Play</strong> mode to grade your decision directly against our DanZero-v2 PyTorch RL engine.
+                Click a <strong className="text-amber-300">Pagat Puzzle</strong> above, build your own hand, or select cards in <strong className="text-cyan-300">Test My Play</strong> mode to grade your decision directly against our DanZero-v3 PyTorch RL engine.
               </p>
             </div>
           )}

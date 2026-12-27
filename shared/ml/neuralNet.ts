@@ -113,9 +113,12 @@ export class GuanDanNeuralNet {
   }
 
   public predict(rawFeatures: Float32Array): NeuralPrediction {
-    const { featureMean, featureStd, layers } = this.meta;
-    const x = new Float32Array(FEATURE_DIM);
-    for (let i = 0; i < FEATURE_DIM; i++) {
+    const { featureMean, featureStd, layers, inputDim } = this.meta;
+    if (rawFeatures.length < inputDim) {
+      throw new Error(`Feature length ${rawFeatures.length} < model inputDim ${inputDim}`);
+    }
+    const x = new Float32Array(inputDim);
+    for (let i = 0; i < inputDim; i++) {
       const std = featureStd[i] > 1e-6 ? featureStd[i] : 1.0;
       x[i] = (rawFeatures[i] - featureMean[i]) / std;
     }

@@ -1,7 +1,9 @@
 import {
   BotDifficulty,
   Card,
+  CardRank,
   Combo,
+  ComboType,
   GameState,
   HandPartition,
   LevelRank,
@@ -24,13 +26,20 @@ import {
   levelOrderValue,
   nextSeatCCW,
   partnerSeat,
+  prevSeatCCW,
   rankFromLevelOrder,
   seatTeam,
   shuffleCards,
+  SUITS,
 } from '../rules.js';
-import { generateLegalMoves } from '../combinations.js';
+import { classifyCards, generateLegalMoves } from '../combinations.js';
 import { partitionHand } from '../partition.js';
-import { extractStateActionFeatures, FeatureContext } from './features.js';
+import {
+  computePartitionBombStats,
+  extractPassBeliefs,
+  extractStateActionFeatures,
+  FeatureContext,
+} from './features.js';
 import { GuanDanNeuralNet, ModelWeightsFile, NeuralPrediction } from './neuralNet.js';
 
 let cachedNet: GuanDanNeuralNet | null = null;
@@ -56,13 +65,56 @@ export interface SolvePositionInput {
   lastComboSeat: Seat | null;
   playedCards: Card[];
   finishOrder: Seat[];
-  /** Optional play history of the current hand for belief-constrained CRN determinization */
+  /** Optional play history of the current hand for Bayesian belief sampling & 128D features */
   history?: PlayRecord[];
   rules?: RulesConfig;
   rollouts?: number;
   topKForRollouts?: number;
   /** Optional candidate move the user wants graded against ML Optimal (undefined = skip; null = PASS) */
   userCandidate?: Combo | null;
+}
+
+/**
+ * Rich per-seat Bayesian belief state inferred from action history (ignoring partner yields).
+ */
+export interface SeatBelief {
+  /** Soft upper bound on unpaired single rank (levelOrder 2..16; 17 = unconstrained) */
+  passedSingleRank: number;
+  passedSingleAtCurrent: boolean;
+  /** Soft upper bound on Pair rank (levelOrder 2..16; 17 = unconstrained) */
+  passedPairRank: number;
+  passedPairAtCurrent: boolean;
+  /** Soft upper bound on Triple rank (levelOrder 2..14; 17 = unconstrained) */
+  passedTripleRank: number;
+  passedTripleAtCurrent: boolean;
+  /** Soft upper bound on Full House triple rank (levelOrder 2..14; 17 = unconstrained) */
+  passedFullHouseRank: number;
+  passedFullHouseAtCurrent: boolean;
+  /** Soft upper bound on Straight top natural rank (5..14; 17 = unconstrained) */
+  passedStraightRank: number;
+  passedStraightAtCurrent: boolean;
+  /** Soft upper bound on Tube top natural rank (3..14; 17 = unconstrained) */
+  passedTubeRank: number;
+  /** Soft upper bound on Plate top natural rank (2..14; 17 = unconstrained) */
+  passedPlateRank: number;
+  /** General soft upper bound on any 5-card ordinary play */
+  passedFiveCardRank: number;
+  /** Soft upper bound on bomb tier (9 = unconstrained, 0 = likely no bomb) */
+  maxBombTier: number;
+  /** Max primaryRank at `maxBombTier` when a bomb was passed */
+  maxBombRankAtTier: number;
+  /** Probability [0..1] that this seat holds NO bombs */
+  noBombProb: number;
+  /** Structural posteriors for low-card seats (probabilities in [0..1]) */
+  likelyPairProb: number;
+  likelyTripleProb: number;
+  likelyBomb4Prob: number;
+  likelyFiveCardProb: number;
+  likelySixCardProb: number;
+  /** Convenience flag: 2-card seat that passed a single */
+  likelyPair2: boolean;
+  /** Count of non-partner passes recorded at current card count */
+  recentNonPartnerPasses: number;
 }
 
 /**
@@ -101,7 +153,7 @@ export function computeUnseenSummary(
 
 /**
  * Ultra-fast (<0.5ms) live win probability estimate for Team N/S (Team 0) during gameplay,
- * combining remaining card/partition advantage with trained neural Q-evaluation for the active seat.
+ * combining remaining card/partition advantage with finish-order lock-in.
  */
 export function estimateLiveWinProbNS(state: GameState): number {
   if (state.phase === 'HAND_OVER' || state.phase === 'MATCH_OVER') {
@@ -109,11 +161,10 @@ export function estimateLiveWinProbNS(state: GameState): number {
       return state.lastHandSummary.winnerTeam === 0 ? 1 : 0;
     }
   }
-  if (!cachedNet || state.phase !== 'PLAYING') {
+  if (state.phase !== 'PLAYING') {
     return 0.5;
   }
 
-  // Evaluate both teams' hand structure + finish status smoothly
   const p0 = partitionHand(state.hands[0], state.currentLevel, state.rules);
   const p1 = partitionHand(state.hands[1], state.currentLevel, state.rules);
   const p2 = partitionHand(state.hands[2], state.currentLevel, state.rules);
@@ -121,9 +172,9 @@ export function estimateLiveWinProbNS(state: GameState): number {
 
   const finishBonus = (s: Seat) => {
     const idx = state.finishOrder.indexOf(s);
-    if (idx === 0) return 4.2;
-    if (idx === 1) return 2.2;
-    if (idx === 2) return 0.8;
+    if (idx === 0) return 5.5;
+    if (idx === 1) return 2.5;
+    if (idx === 2) return 0.9;
     return 0;
   };
 
@@ -177,32 +228,720 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-function partitionBombPower(part: HandPartition): number {
-  let power = 0;
-  for (const g of part.groups) {
-    if (g.bombTier > 0) {
-      // Tier 1 (4-bomb)=1.0, Tier 2 (5-bomb)=1.575, Tier 3 (Straight Flush)=2.15, Tier 4 (6-bomb)=2.725...
-      power += 1.0 + 0.575 * (g.bombTier - 1);
+/**
+ * Build full per-seat Bayesian beliefs from play history across ALL combo types
+ * (SINGLE, PAIR, TRIPLE, STRAIGHT, FULL_HOUSE, TUBE, PLATE, and bombs), ignoring partner yields.
+ */
+export function buildSeatBeliefs(
+  history: PlayRecord[] | undefined,
+  handCounts: [number, number, number, number]
+): [SeatBelief, SeatBelief, SeatBelief, SeatBelief] {
+  const makeEmpty = (): SeatBelief => ({
+    passedSingleRank: 17,
+    passedSingleAtCurrent: false,
+    passedPairRank: 17,
+    passedPairAtCurrent: false,
+    passedTripleRank: 17,
+    passedTripleAtCurrent: false,
+    passedFullHouseRank: 17,
+    passedFullHouseAtCurrent: false,
+    passedStraightRank: 17,
+    passedStraightAtCurrent: false,
+    passedTubeRank: 17,
+    passedPlateRank: 17,
+    passedFiveCardRank: 17,
+    maxBombTier: 9,
+    maxBombRankAtTier: 16,
+    noBombProb: 0,
+    likelyPairProb: 0,
+    likelyTripleProb: 0,
+    likelyBomb4Prob: 0,
+    likelyFiveCardProb: 0,
+    likelySixCardProb: 0,
+    likelyPair2: false,
+    recentNonPartnerPasses: 0,
+  });
+
+  const beliefs: [SeatBelief, SeatBelief, SeatBelief, SeatBelief] = [
+    makeEmpty(),
+    makeEmpty(),
+    makeEmpty(),
+    makeEmpty(),
+  ];
+  if (!history || history.length === 0) return beliefs;
+
+  const passedTypesAtCurrent: [Set<ComboType>, Set<ComboType>, Set<ComboType>, Set<ComboType>] = [
+    new Set(),
+    new Set(),
+    new Set(),
+    new Set(),
+  ];
+  const passedBombAtCurrent: [boolean, boolean, boolean, boolean] = [false, false, false, false];
+
+  let activeCombo: Combo | null = null;
+  let activeSeat: Seat | null = null;
+  let activeTrick = -1;
+  let activeRemainingAfter = 27;
+
+  for (const rec of history) {
+    if (rec.trickNumber !== activeTrick) {
+      activeCombo = null;
+      activeSeat = null;
+      activeTrick = rec.trickNumber;
+      activeRemainingAfter = 27;
+    }
+
+    if (rec.combo !== null) {
+      activeCombo = rec.combo;
+      activeSeat = rec.seat;
+      activeRemainingAfter = rec.remainingAfter;
+    } else if (activeCombo !== null && activeSeat !== null) {
+      // Ignore partner yields
+      const yieldedToPartner = seatTeam(rec.seat) === seatTeam(activeSeat);
+      if (yieldedToPartner) continue;
+
+      const b = beliefs[rec.seat];
+      const curCnt = handCounts[rec.seat];
+      const atCurrent = curCnt > 0 && rec.remainingAfter === curCnt;
+      if (atCurrent) {
+        b.recentNonPartnerPasses++;
+      }
+
+      if (activeCombo.bombTier > 0) {
+        // Passed an opponent's bomb -> unlikely to hold a higher bomb
+        if (
+          activeCombo.bombTier < b.maxBombTier ||
+          (activeCombo.bombTier === b.maxBombTier &&
+            activeCombo.primaryRank < b.maxBombRankAtTier)
+        ) {
+          b.maxBombTier = activeCombo.bombTier;
+          b.maxBombRankAtTier = activeCombo.primaryRank;
+        }
+        if (atCurrent) {
+          passedBombAtCurrent[rec.seat] = true;
+        }
+        if (
+          activeCombo.bombTier === 1 &&
+          activeCombo.primaryRank <= 8 &&
+          (atCurrent || rec.remainingAfter <= 12 || activeRemainingAfter <= 6)
+        ) {
+          b.noBombProb = Math.max(b.noBombProb, atCurrent ? 0.78 : 0.62);
+        }
+      } else {
+        // Passed an opponent's ordinary play
+        if (activeRemainingAfter <= 2) {
+          b.noBombProb = Math.max(b.noBombProb, atCurrent ? 0.90 : 0.78);
+        } else if (activeRemainingAfter <= 4) {
+          b.noBombProb = Math.max(b.noBombProb, atCurrent ? 0.75 : 0.55);
+        }
+
+        switch (activeCombo.type) {
+          case 'SINGLE':
+            b.passedSingleRank = Math.min(b.passedSingleRank, activeCombo.primaryRank);
+            if (atCurrent) b.passedSingleAtCurrent = true;
+            break;
+          case 'PAIR':
+            b.passedPairRank = Math.min(b.passedPairRank, activeCombo.primaryRank);
+            if (atCurrent) b.passedPairAtCurrent = true;
+            break;
+          case 'TRIPLE':
+            b.passedTripleRank = Math.min(b.passedTripleRank, activeCombo.primaryRank);
+            if (atCurrent) b.passedTripleAtCurrent = true;
+            break;
+          case 'FULL_HOUSE':
+            b.passedFullHouseRank = Math.min(b.passedFullHouseRank, activeCombo.primaryRank);
+            b.passedFiveCardRank = Math.min(b.passedFiveCardRank, activeCombo.primaryRank);
+            if (atCurrent) b.passedFullHouseAtCurrent = true;
+            break;
+          case 'STRAIGHT':
+            b.passedStraightRank = Math.min(b.passedStraightRank, activeCombo.primaryRank);
+            b.passedFiveCardRank = Math.min(b.passedFiveCardRank, activeCombo.primaryRank);
+            if (atCurrent) b.passedStraightAtCurrent = true;
+            break;
+          case 'TUBE':
+            b.passedTubeRank = Math.min(b.passedTubeRank, activeCombo.primaryRank);
+            break;
+          case 'PLATE':
+            b.passedPlateRank = Math.min(b.passedPlateRank, activeCombo.primaryRank);
+            break;
+        }
+
+        if (atCurrent) {
+          passedTypesAtCurrent[rec.seat].add(activeCombo.type);
+        }
+      }
     }
   }
-  return power;
+
+  // Derive structural posteriors for low-card seats (2, 3, 4, 5, 6 cards)
+  for (let s = 0 as Seat; s < 4; s = (s + 1) as Seat) {
+    const b = beliefs[s];
+    const cnt = handCounts[s];
+    const pTypes = passedTypesAtCurrent[s];
+
+    if (cnt === 2) {
+      if (b.passedSingleAtCurrent) {
+        b.likelyPair2 = true;
+        if (b.passedSingleRank <= 11) b.likelyPairProb = 0.88;
+        else if (b.passedSingleRank <= 13) b.likelyPairProb = 0.78;
+        else b.likelyPairProb = 0.62;
+      } else if (b.passedSingleRank <= 10) {
+        b.likelyPairProb = 0.52;
+      }
+      if (b.passedPairAtCurrent && b.passedPairRank <= 6 && !b.passedSingleAtCurrent) {
+        b.likelyPairProb = Math.min(b.likelyPairProb, 0.2);
+      }
+    } else if (cnt === 3) {
+      const passedS = pTypes.has('SINGLE');
+      const passedP = pTypes.has('PAIR');
+      if (passedS && passedP) {
+        b.likelyTripleProb = 0.86;
+      } else if (passedP && b.passedPairRank <= 12) {
+        b.likelyTripleProb = 0.78;
+      } else if (passedS && b.passedSingleRank <= 11) {
+        b.likelyTripleProb = 0.72;
+      } else if (passedS || passedP) {
+        b.likelyTripleProb = 0.5;
+      }
+      if (b.passedTripleAtCurrent && b.passedTripleRank <= 5) {
+        b.likelyTripleProb = Math.min(b.likelyTripleProb, 0.2);
+      }
+    } else if (cnt === 4) {
+      if (!passedBombAtCurrent[s] && b.noBombProb < 0.5) {
+        const subCount =
+          (pTypes.has('SINGLE') ? 1 : 0) +
+          (pTypes.has('PAIR') ? 1 : 0) +
+          (pTypes.has('TRIPLE') ? 1 : 0);
+        if (subCount >= 2) b.likelyBomb4Prob = 0.52;
+        else if (subCount === 1 && (b.passedSingleRank <= 10 || b.passedPairRank <= 10)) {
+          b.likelyBomb4Prob = 0.30;
+        }
+      }
+    } else if (cnt === 5) {
+      const subTypes =
+        (pTypes.has('SINGLE') ? 1 : 0) +
+        (pTypes.has('PAIR') ? 1 : 0) +
+        (pTypes.has('TRIPLE') ? 1 : 0);
+      if (subTypes >= 2) {
+        b.likelyFiveCardProb = 0.85;
+      } else if (
+        subTypes === 1 &&
+        (b.passedSingleRank <= 12 || b.passedPairRank <= 12 || b.passedTripleRank <= 12)
+      ) {
+        b.likelyFiveCardProb = 0.74;
+      } else if (subTypes === 1) {
+        b.likelyFiveCardProb = 0.52;
+      }
+    } else if (cnt === 6) {
+      const subTypes =
+        (pTypes.has('SINGLE') ? 1 : 0) +
+        (pTypes.has('PAIR') ? 1 : 0) +
+        (pTypes.has('TRIPLE') ? 1 : 0) +
+        (pTypes.has('STRAIGHT') || pTypes.has('FULL_HOUSE') ? 1 : 0);
+      if (subTypes >= 2) b.likelySixCardProb = 0.64;
+      else if (subTypes === 1) b.likelySixCardProb = 0.40;
+    }
+  }
+
+  return beliefs;
+}
+
+/** Weighted random choice from parallel items & positive weights using deterministic rng */
+function pickWeightedIndex(weights: number[], rng: () => number): number {
+  let total = 0;
+  for (let i = 0; i < weights.length; i++) total += weights[i];
+  if (total <= 0) return Math.floor(rng() * weights.length);
+  let r = rng() * total;
+  for (let i = 0; i < weights.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return i;
+  }
+  return weights.length - 1;
+}
+
+/** Remove sorted or unsorted indices cleanly from an array */
+function removeIndicesInPlace<T>(arr: T[], indices: number[]): void {
+  const sorted = indices.slice().sort((a, b) => b - a);
+  for (const idx of sorted) {
+    arr.splice(idx, 1);
+  }
+}
+
+/** Compute belief compatibility weight for assigning `card` to `seat` given its current rank counts */
+function cardBeliefWeight(
+  card: Card,
+  currentRankCount: number,
+  belief: SeatBelief,
+  level: LevelRank
+): number {
+  const lv = levelOrderValue(card.rank, level);
+  let w = 1.0;
+
+  // 1. Single rank soft upper bound (relaxed slightly if card is pairing an existing card within passedPairRank)
+  if (lv > belief.passedSingleRank) {
+    if (currentRankCount >= 1 && lv <= belief.passedPairRank) {
+      w *= 0.45;
+    } else if (lv === belief.passedSingleRank + 1) {
+      w *= belief.passedSingleAtCurrent ? 0.12 : 0.28;
+    } else {
+      w *= belief.passedSingleAtCurrent ? 0.04 : 0.12;
+    }
+  }
+
+  // 2. Pair rank soft upper bound
+  if (currentRankCount === 1 && lv > belief.passedPairRank) {
+    w *= belief.passedPairAtCurrent ? 0.05 : 0.14;
+  }
+
+  // 3. Triple rank soft upper bound
+  if (currentRankCount === 2 && lv > belief.passedTripleRank) {
+    w *= belief.passedTripleAtCurrent ? 0.05 : 0.14;
+  }
+
+  // 4. Bomb soft upper bound (passing a bomb or failing to bomb critical endgame threats)
+  if (currentRankCount >= 3 && card.rank <= 14) {
+    const nextCnt = currentRankCount + 1;
+    const nextTier = nextCnt === 4 ? 1 : nextCnt === 5 ? 2 : nextCnt - 2;
+    if (belief.noBombProb > 0.5) {
+      w *= Math.max(0.06, 1.0 - 0.85 * belief.noBombProb);
+    }
+    if (
+      nextTier > belief.maxBombTier ||
+      (nextTier === belief.maxBombTier && lv > belief.maxBombRankAtTier)
+    ) {
+      w *= 0.08;
+    }
+  }
+
+  return Math.max(w, 0.025); // Small exploration epsilon so surprises remain modeled
+}
+
+function getStraightWindows(acesHighOnly: boolean): { ranks: CardRank[]; topRank: number }[] {
+  const out: { ranks: CardRank[]; topRank: number }[] = [];
+  if (!acesHighOnly) out.push({ ranks: [14, 2, 3, 4, 5], topRank: 5 });
+  for (let s = 2; s <= 10; s++) {
+    out.push({
+      ranks: [s, s + 1, s + 2, s + 3, s + 4] as CardRank[],
+      topRank: s + 4,
+    });
+  }
+  return out;
+}
+
+function getTubeWindows(acesHighOnly: boolean): { ranks: CardRank[]; topRank: number }[] {
+  const out: { ranks: CardRank[]; topRank: number }[] = [];
+  if (!acesHighOnly) out.push({ ranks: [14, 2, 3], topRank: 3 });
+  for (let s = 2; s <= 12; s++) {
+    out.push({ ranks: [s, s + 1, s + 2] as CardRank[], topRank: s + 2 });
+  }
+  return out;
+}
+
+function getPlateWindows(acesHighOnly: boolean): { ranks: CardRank[]; topRank: number }[] {
+  const out: { ranks: CardRank[]; topRank: number }[] = [];
+  if (!acesHighOnly) out.push({ ranks: [14, 2], topRank: 2 });
+  for (let s = 2; s <= 13; s++) {
+    out.push({ ranks: [s, s + 1] as CardRank[], topRank: s + 1 });
+  }
+  return out;
+}
+
+/**
+ * Pre-sample N belief-constrained determinized unseen-hand deals ONCE so all candidates
+ * are evaluated with Common Random Numbers (CRN) reflecting full play history!
+ * 100% deterministic for a given `seed`.
+ */
+function sampleDeterminizedDeals(
+  unseenPool: Card[],
+  mySeat: Seat,
+  myHand: Card[],
+  handCounts: [number, number, number, number],
+  nRollouts: number,
+  seed: number,
+  level: LevelRank,
+  rules: RulesConfig,
+  beliefs: [SeatBelief, SeatBelief, SeatBelief, SeatBelief]
+): [Card[], Card[], Card[], Card[]][] {
+  const rng = mulberry32(seed);
+  const deals: [Card[], Card[], Card[], Card[]][] = [];
+  const straightWins = getStraightWindows(rules.acesHighOnly);
+  const tubeWins = getTubeWindows(rules.acesHighOnly);
+  const plateWins = getPlateWindows(rules.acesHighOnly);
+
+  const otherSeatsBase = ([0, 1, 2, 3] as Seat[])
+    .filter((s) => s !== mySeat && handCounts[s] > 0)
+    .sort((a, b) => handCounts[a] - handCounts[b] || a - b);
+
+  for (let r = 0; r < nRollouts; r++) {
+    const remaining = shuffleCards(unseenPool, rng);
+    const simHands: [Card[], Card[], Card[], Card[]] = [[], [], [], []];
+    simHands[mySeat] = myHand.slice();
+
+    const assigned = new Set<Seat>();
+
+    // Stage A: Low-card structural posterior assignment (smallest hands first, with exploration epsilon)
+    for (const s of otherSeatsBase) {
+      const cnt = handCounts[s];
+      const b = beliefs[s];
+      if (remaining.length < cnt) continue;
+
+      if (cnt === 1) {
+        // Weighted single draw respecting passedSingleRank
+        const weights = remaining.map((c) => cardBeliefWeight(c, 0, b, level));
+        const pick = pickWeightedIndex(weights, rng);
+        simHands[s] = [remaining[pick]];
+        remaining.splice(pick, 1);
+        assigned.add(s);
+        continue;
+      }
+
+      if (cnt === 2) {
+        const pairProb =
+          b.likelyPairProb > 0
+            ? b.likelyPairProb
+            : b.passedPairAtCurrent && b.passedPairRank <= 6
+            ? 0.12
+            : 0.28;
+        if (rng() < pairProb) {
+          const byRank = new Map<number, number[]>();
+          for (let i = 0; i < remaining.length; i++) {
+            const rk = remaining[i].rank;
+            const arr = byRank.get(rk);
+            if (arr) arr.push(i);
+            else byRank.set(rk, [i]);
+          }
+          const candPairs: { idxs: [number, number]; weight: number }[] = [];
+          for (const [rk, idxs] of byRank) {
+            if (idxs.length < 2) continue;
+            const lv = levelOrderValue(rk as CardRank, level);
+            let w = rk >= 15 ? 0.45 : 1.0;
+            if (lv > b.passedPairRank) w *= b.passedPairAtCurrent ? 0.05 : 0.12;
+            candPairs.push({ idxs: [idxs[0], idxs[1]], weight: Math.max(w, 0.03) });
+          }
+          if (candPairs.length > 0) {
+            const pick = pickWeightedIndex(
+              candPairs.map((p) => p.weight),
+              rng
+            );
+            const [i1, i2] = candPairs[pick].idxs;
+            simHands[s] = [remaining[i1], remaining[i2]];
+            removeIndicesInPlace(remaining, [i1, i2]);
+            assigned.add(s);
+          }
+        }
+        continue;
+      }
+
+      if (cnt === 3) {
+        const tripleProb = b.likelyTripleProb > 0 ? b.likelyTripleProb : 0.14;
+        if (rng() < tripleProb) {
+          const byRank = new Map<number, number[]>();
+          for (let i = 0; i < remaining.length; i++) {
+            const rk = remaining[i].rank;
+            if (rk >= 15) continue;
+            const arr = byRank.get(rk);
+            if (arr) arr.push(i);
+            else byRank.set(rk, [i]);
+          }
+          const candTriples: { idxs: number[]; weight: number }[] = [];
+          for (const [rk, idxs] of byRank) {
+            if (idxs.length < 3) continue;
+            const lv = levelOrderValue(rk as CardRank, level);
+            const w = lv <= b.passedTripleRank ? 1.0 : b.passedTripleAtCurrent ? 0.05 : 0.12;
+            candTriples.push({ idxs: [idxs[0], idxs[1], idxs[2]], weight: w });
+          }
+          if (candTriples.length > 0) {
+            const pick = pickWeightedIndex(
+              candTriples.map((t) => t.weight),
+              rng
+            );
+            const chosen = candTriples[pick].idxs;
+            simHands[s] = chosen.map((idx) => remaining[idx]);
+            removeIndicesInPlace(remaining, chosen);
+            assigned.add(s);
+          }
+        }
+        continue;
+      }
+
+      if (cnt === 4 && b.likelyBomb4Prob > 0 && b.maxBombTier >= 1 && b.noBombProb < 0.6) {
+        if (rng() < b.likelyBomb4Prob) {
+          const byRank = new Map<number, number[]>();
+          for (let i = 0; i < remaining.length; i++) {
+            const rk = remaining[i].rank;
+            if (rk >= 15) continue;
+            const arr = byRank.get(rk);
+            if (arr) arr.push(i);
+            else byRank.set(rk, [i]);
+          }
+          const candBombs: { idxs: number[]; weight: number }[] = [];
+          for (const [rk, idxs] of byRank) {
+            if (idxs.length < 4) continue;
+            const lv = levelOrderValue(rk as CardRank, level);
+            const ok = b.maxBombTier > 1 || lv <= b.maxBombRankAtTier;
+            candBombs.push({
+              idxs: idxs.slice(0, 4),
+              weight: ok ? 1.0 : 0.08,
+            });
+          }
+          if (candBombs.length > 0) {
+            const pick = pickWeightedIndex(
+              candBombs.map((c) => c.weight),
+              rng
+            );
+            const chosen = candBombs[pick].idxs;
+            simHands[s] = chosen.map((idx) => remaining[idx]);
+            removeIndicesInPlace(remaining, chosen);
+            assigned.add(s);
+          }
+        }
+        continue;
+      }
+
+      if (cnt === 5) {
+        const fiveProb = b.likelyFiveCardProb > 0 ? b.likelyFiveCardProb : 0.16;
+        if (rng() < fiveProb) {
+          const byRank = new Map<number, number[]>();
+          const bySuitRank = new Map<string, number>();
+          for (let i = 0; i < remaining.length; i++) {
+            const c = remaining[i];
+            const arr = byRank.get(c.rank);
+            if (arr) arr.push(i);
+            else byRank.set(c.rank, [i]);
+            if (c.rank <= 14) {
+              const sk = `${c.suit}:${c.rank}`;
+              if (!bySuitRank.has(sk)) bySuitRank.set(sk, i);
+            }
+          }
+
+          const cand5: { idxs: number[]; weight: number }[] = [];
+
+          // 5a. Full House candidates
+          const tripleRanks = [...byRank.entries()].filter(([rk, idxs]) => rk <= 14 && idxs.length >= 3);
+          const pairRanks = [...byRank.entries()].filter(([, idxs]) => idxs.length >= 2);
+          if (tripleRanks.length > 0 && pairRanks.length > 1) {
+            for (const [tr, tIdxs] of tripleRanks) {
+              const otherPairs = pairRanks.filter(([pr]) => pr !== tr);
+              if (otherPairs.length === 0) continue;
+              const [, pIdxs] = otherPairs[Math.floor(rng() * otherPairs.length)];
+              const lv = levelOrderValue(tr as CardRank, level);
+              const w =
+                lv <= b.passedFullHouseRank
+                  ? 2.0
+                  : b.passedFullHouseAtCurrent
+                  ? 0.08
+                  : 0.2;
+              cand5.push({
+                idxs: [tIdxs[0], tIdxs[1], tIdxs[2], pIdxs[0], pIdxs[1]],
+                weight: w,
+              });
+            }
+          }
+
+          // 5b. Straight candidates
+          for (const win of straightWins) {
+            const picked: number[] = [];
+            let ok = true;
+            for (const rk of win.ranks) {
+              const idxs = byRank.get(rk);
+              if (!idxs || idxs.length === 0) {
+                ok = false;
+                break;
+              }
+              picked.push(idxs[0]);
+            }
+            if (ok) {
+              const w =
+                win.topRank <= b.passedStraightRank
+                  ? 1.8
+                  : b.passedStraightAtCurrent
+                  ? 0.08
+                  : 0.2;
+              cand5.push({ idxs: picked, weight: w });
+            }
+          }
+
+          // 5c. Straight Flush candidates (respecting maxBombTier & noBombProb)
+          if (b.maxBombTier >= 3 && b.noBombProb < 0.7) {
+            for (const suit of SUITS) {
+              for (const win of straightWins) {
+                const picked: number[] = [];
+                let ok = true;
+                for (const rk of win.ranks) {
+                  const idx = bySuitRank.get(`${suit}:${rk}`);
+                  if (idx === undefined) {
+                    ok = false;
+                    break;
+                  }
+                  picked.push(idx);
+                }
+                if (ok) {
+                  const bombOk = b.maxBombTier > 3 || win.topRank <= b.maxBombRankAtTier;
+                  const w = (bombOk ? 0.9 : 0.06) * (1.0 - 0.7 * b.noBombProb);
+                  cand5.push({ idxs: picked, weight: Math.max(w, 0.03) });
+                }
+              }
+            }
+          }
+
+          // 5d. 5-Bomb candidates
+          if (b.maxBombTier >= 2 && b.noBombProb < 0.7) {
+            for (const [rk, idxs] of byRank) {
+              if (rk <= 14 && idxs.length >= 5) {
+                const lv = levelOrderValue(rk as CardRank, level);
+                const bombOk = b.maxBombTier > 2 || lv <= b.maxBombRankAtTier;
+                const w = (bombOk ? 0.75 : 0.05) * (1.0 - 0.7 * b.noBombProb);
+                cand5.push({ idxs: idxs.slice(0, 5), weight: Math.max(w, 0.03) });
+              }
+            }
+          }
+
+          if (cand5.length > 0) {
+            const pick = pickWeightedIndex(
+              cand5.map((c) => c.weight),
+              rng
+            );
+            const chosen = cand5[pick].idxs;
+            simHands[s] = chosen.map((idx) => remaining[idx]);
+            removeIndicesInPlace(remaining, chosen);
+            assigned.add(s);
+          }
+        }
+        continue;
+      }
+
+      if (cnt === 6 && b.likelySixCardProb > 0) {
+        if (rng() < b.likelySixCardProb) {
+          const byRank = new Map<number, number[]>();
+          for (let i = 0; i < remaining.length; i++) {
+            const rk = remaining[i].rank;
+            if (rk >= 15) continue;
+            const arr = byRank.get(rk);
+            if (arr) arr.push(i);
+            else byRank.set(rk, [i]);
+          }
+          const cand6: { idxs: number[]; weight: number }[] = [];
+          for (const win of tubeWins) {
+            const a = byRank.get(win.ranks[0]);
+            const m = byRank.get(win.ranks[1]);
+            const z = byRank.get(win.ranks[2]);
+            if (a && a.length >= 2 && m && m.length >= 2 && z && z.length >= 2) {
+              cand6.push({
+                idxs: [a[0], a[1], m[0], m[1], z[0], z[1]],
+                weight: win.topRank <= b.passedTubeRank ? 1.5 : 0.1,
+              });
+            }
+          }
+          for (const win of plateWins) {
+            const a = byRank.get(win.ranks[0]);
+            const z = byRank.get(win.ranks[1]);
+            if (a && a.length >= 3 && z && z.length >= 3) {
+              cand6.push({
+                idxs: [a[0], a[1], a[2], z[0], z[1], z[2]],
+                weight: win.topRank <= b.passedPlateRank ? 1.5 : 0.1,
+              });
+            }
+          }
+          if (cand6.length > 0) {
+            const pick = pickWeightedIndex(
+              cand6.map((c) => c.weight),
+              rng
+            );
+            const chosen = cand6[pick].idxs;
+            simHands[s] = chosen.map((idx) => remaining[idx]);
+            removeIndicesInPlace(remaining, chosen);
+            assigned.add(s);
+          }
+        }
+      }
+    }
+
+    // Stage B: Fill remaining open seats respecting per-seat soft bounds smoothly
+    const openSeats = otherSeatsBase.filter((s) => !assigned.has(s));
+    if (openSeats.length > 0 && remaining.length > 0) {
+      const slotsLeft = new Int32Array(4);
+      let totalNeeded = 0;
+      for (const s of openSeats) {
+        slotsLeft[s] = handCounts[s];
+        totalNeeded += handCounts[s];
+      }
+      const seatRankCounts: [Int8Array, Int8Array, Int8Array, Int8Array] = [
+        new Int8Array(17),
+        new Int8Array(17),
+        new Int8Array(17),
+        new Int8Array(17),
+      ];
+
+      if (remaining.length <= totalNeeded) {
+        // Real-game exact unseen pool: process high-levelOrder cards first so constrained seats
+        // smoothly route high cards to unconstrained seats before capacity runs out!
+        // Preserves randomized order within equal levelOrder values.
+        remaining.sort(
+          (a, b) => levelOrderValue(b.rank, level) - levelOrderValue(a.rank, level)
+        );
+        for (const card of remaining) {
+          const lv = levelOrderValue(card.rank, level);
+          const avail: Seat[] = [];
+          const weights: number[] = [];
+          for (const s of openSeats) {
+            if (slotsLeft[s] <= 0) continue;
+            avail.push(s);
+            const bw = cardBeliefWeight(card, seatRankCounts[s][lv], beliefs[s], level);
+            weights.push(slotsLeft[s] * bw);
+          }
+          if (avail.length === 0) break;
+          const pickSeat = avail[pickWeightedIndex(weights, rng)];
+          simHands[pickSeat].push(card);
+          seatRankCounts[pickSeat][lv]++;
+          slotsLeft[pickSeat]--;
+        }
+      } else {
+        // Synthetic position with partial playedCards (more unseen cards than slots):
+        // Draw belief-weighted cards per seat (smallest hands first) so beliefs work even with 1 opponent!
+        for (const s of openSeats) {
+          const b = beliefs[s];
+          while (slotsLeft[s] > 0 && remaining.length > 0) {
+            const weights = new Array<number>(remaining.length);
+            for (let i = 0; i < remaining.length; i++) {
+              const c = remaining[i];
+              const lv = levelOrderValue(c.rank, level);
+              weights[i] = cardBeliefWeight(c, seatRankCounts[s][lv], b, level);
+            }
+            const pickIdx = pickWeightedIndex(weights, rng);
+            const chosen = remaining[pickIdx];
+            simHands[s].push(chosen);
+            seatRankCounts[s][levelOrderValue(chosen.rank, level)]++;
+            slotsLeft[s]--;
+            // Swap-pop O(1) removal
+            remaining[pickIdx] = remaining[remaining.length - 1];
+            remaining.pop();
+          }
+        }
+      }
+    }
+
+    deals.push(simHands);
+  }
+  return deals;
 }
 
 /**
  * Guan Dan Grandmaster Tactical Adjustment (aligned with Pagat.com Strategy principles):
- * Prevents early-game bomb waste, early Joker overkill, and partner bombing while
- * rewarding unstoppable 1-2 turn endgames, defensive endgame bombs, and clean shedding.
+ * Verified level-shift safe across ALL Pagat levels (Lv 2, Lv 8, Lv A).
+ * Prevents early-game bomb waste, Trick-1 Joker overkill, bomb-tier downgrades, partner bombing,
+ * and seat-order feeding blunders while rewarding clean shedding, safe partner feeds, and blocks.
  */
 function grandmasterTacticalAdjustment(
   ctx: FeatureContext,
   action: Combo | null,
   before: HandPartition,
-  after: HandPartition
+  after: HandPartition,
+  seatBeliefs?: [SeatBelief, SeatBelief, SeatBelief, SeatBelief]
 ): number {
   const { seat, hand, level, handCounts, lastCombo, lastComboSeat, finishOrder } = ctx;
   const pSeat = partnerSeat(seat);
   const rightOpp = nextSeatCCW(seat);
-  const leftOpp = nextSeatCCW(pSeat);
+  const leftOpp = prevSeatCCW(seat);
   const partnerCnt = handCounts[pSeat];
   const rightOppCnt = handCounts[rightOpp];
   const leftOppCnt = handCounts[leftOpp];
@@ -214,8 +953,9 @@ function grandmasterTacticalAdjustment(
 
   // Immediate winning play always dominates
   if (action !== null && action.cards.length === myCnt) {
-    const is12 = finishOrder.length === 1 && finishOrder[0] === pSeat;
-    return is12 ? 4.5 : 3.5;
+    if (finishOrder.length === 1 && finishOrder[0] === pSeat) return 4.6;
+    if (finishOrder.length === 0) return 3.9;
+    return 3.0;
   }
 
   let adj = 0;
@@ -223,14 +963,14 @@ function grandmasterTacticalAdjustment(
   if (action === null) {
     // PASS
     if (lastByPartner) {
-      adj += 0.45;
-      if (lastCombo && lastCombo.primaryRank >= 12) adj += 0.35;
+      adj += 0.48;
+      if (lastCombo && lastCombo.primaryRank >= 12) adj += 0.38;
     } else if (minOpp <= 2) {
       // Critical endgame: passing an opponent's play when an opponent is at 1-2 cards risks instant loss
-      adj -= 1.25;
+      const actorCnt = lastComboSeat !== null ? handCounts[lastComboSeat] : 27;
+      adj -= actorCnt <= 2 ? 2.8 : 1.9;
     } else if (minOpp <= 4) {
-      // Dangerous to pass when an opponent is almost out
-      adj -= 0.75;
+      adj -= 0.85;
     }
     return adj;
   }
@@ -238,353 +978,861 @@ function grandmasterTacticalAdjustment(
   const isBomb = action.bombTier > 0;
   const wildsUsed = action.cards.filter((c) => isWildCard(c, level)).length;
 
-  // 1. Bomb Conservation & Timing (critical Pagat Guan Dan strategy!)
+  // 1. Bomb Conservation & Timing
   if (isBomb) {
     if (lastByPartner) {
-      // Never bomb your own partner unless it wins immediately (already handled above)
-      adj -= 4.5;
+      // Never bomb your own partner unless it wins immediately (already returned above)
+      adj -= 6.5;
     } else if (isLeading) {
-      // Leading a bomb when you already hold the lead is almost always terrible unless it sets up an immediate checkmate!
+      // Leading a bomb when you already hold the lead is almost always terrible unless it sets up a 2-turn checkmate!
       if (after.turns === 1) {
-        adj += 0.9; // Checkmate in 2 turns!
+        adj += 1.05;
       } else if (myCnt >= 10 && minOpp >= 8) {
-        adj -= 2.6 + action.bombTier * 0.35;
+        adj -= 3.4 + action.bombTier * 0.4;
       } else if (minOpp >= 6) {
-        adj -= 1.5 + action.bombTier * 0.25;
+        adj -= 2.2 + action.bombTier * 0.3;
+      } else if (minOpp >= 4) {
+        adj -= 1.0 + action.bombTier * 0.2;
       }
     } else {
       // Following an opponent's play with a bomb
       if (after.turns === 1) {
-        adj += 1.1; // Bomb to seize lead and empty next turn!
+        adj += 1.25; // Bomb to seize lead and empty next turn!
       } else if (minOpp <= 5) {
-        // High-value defensive bomb against an opponent about to go out!
-        adj += 0.85 - (action.bombTier - 1) * 0.12;
+        // High-value defensive bomb against an opponent about to go out — prefer cheapest effective bomb!
+        adj += 1.05 - (action.bombTier - 1) * 0.22;
       } else if (minOpp >= 16) {
-        // Early game (opponents still have 16+ cards): strongly conserve bombs on singles/pairs/triples!
         const isSmallTarget =
           lastCombo !== null &&
           lastCombo.bombTier === 0 &&
           (lastCombo.type === 'SINGLE' || lastCombo.type === 'PAIR' || lastCombo.type === 'TRIPLE');
-        adj -= (isSmallTarget ? 2.1 : 1.15) + action.bombTier * 0.3;
+        adj -= (isSmallTarget ? 2.4 : 1.35) + action.bombTier * 0.32;
       } else if (minOpp >= 10) {
         const isSmallTarget =
           lastCombo !== null &&
           lastCombo.bombTier === 0 &&
           (lastCombo.type === 'SINGLE' || lastCombo.type === 'PAIR');
-        adj -= (isSmallTarget ? 1.35 : 0.65) + action.bombTier * 0.22;
+        adj -= (isSmallTarget ? 1.55 : 0.75) + action.bombTier * 0.24;
       }
     }
   } else {
     // Ordinary non-bomb plays
     if (lastByPartner) {
-      // Don't needlessly overtake partner's strong play unless you're finishing in 1-2 turns
+      // Don't needlessly overtake partner's strong play unless finishing in 1-2 turns
       if (after.turns > 2 && lastCombo && lastCombo.primaryRank >= 12) {
-        adj -= 0.75;
+        adj -= 0.85;
       }
     }
 
     if (isLeading) {
-      // Leading: reward shedding low/mid combos & singles cleanly; penalize wasting high control or wildcards early
+      // Early-game lead restraint: keep Jokers, Level cards, and Wilds for control
       if (myCnt >= 14) {
-        if (action.primaryRank >= 15) adj -= 0.65; // Don't lead Jokers on Trick 1!
-        else if (action.primaryRank === 14 && action.cards.length <= 2) adj -= 0.35; // Keep Level cards for control
-        if (wildsUsed > 0 && action.cards.length <= 2) adj -= 0.65 * wildsUsed;
+        if (action.primaryRank >= 15) adj -= 0.72;
+        else if (action.primaryRank === 14 && action.cards.length <= 2) adj -= 0.38;
+        if (wildsUsed > 0 && action.cards.length <= 2) adj -= 0.7 * wildsUsed;
       }
-      // Safe partner feeding: ONLY feed partner's exact card count when the next opponent (rightOpp)
-      // acting BEFORE partner does NOT also threaten to go out on that same combo size!
+
+      const rightBelief = seatBeliefs?.[rightOpp];
+      const partnerBelief = seatBeliefs?.[pSeat];
+
+      // Safe partner feeding: ONLY feed partner's exact card count when rightOpp does NOT threaten!
+      // Note: primaryRank <= 10 is level-shift safe across Lv 2, Lv 8, Lv A (always includes <= 10, excludes Q/K/A/Lv).
       const rightOppThreatensSameSize =
-        rightOppCnt > 0 && (rightOppCnt === action.cards.length || rightOppCnt <= 2);
+        rightOppCnt > 0 &&
+        (rightOppCnt === action.cards.length ||
+          (rightOppCnt <= 2 &&
+            !(rightOppCnt === 2 && action.type === 'SINGLE' && (rightBelief?.likelyPairProb ?? 0) >= 0.7)) ||
+          (rightOppCnt === 3 && action.cards.length === 3));
+
       if (
         partnerCnt > 0 &&
         partnerCnt <= 3 &&
         action.cards.length === partnerCnt &&
-        action.primaryRank <= 9 &&
+        action.primaryRank <= 10 &&
         !rightOppThreatensSameSize
       ) {
-        adj += 0.75;
+        adj += 1.05 + (10 - action.primaryRank) * 0.04;
+        if (finishOrder.length === 0) adj += 0.25;
+        if (partnerCnt === 2 && (partnerBelief?.likelyPairProb ?? 0) >= 0.5) adj += 0.25;
       }
 
-      // Seat-order blocking (顶下家): NEVER gift-wrap the next opponent's exact winning card count!
+      // Seat-order blocking (顶下家): NEVER gift-wrap rightOpp's exact winning card count!
       if (rightOppCnt === 1) {
         if (action.type === 'SINGLE') {
-          if (action.primaryRank <= 10) adj -= 3.0;
-          else if (action.primaryRank <= 13) adj -= 2.0;
-          else adj += 0.35; // High trump/Joker blocks a 1-card opponent cleanly
+          if (action.primaryRank <= 10) adj -= 3.4;
+          else if (action.primaryRank <= 13) adj -= 2.4;
+          else adj += 0.4; // High Level/Joker blocks a 1-card opponent cleanly
         } else if (action.cards.length >= 2) {
-          adj += 0.95; // Multi-card lead is completely unplayable by a 1-card opponent!
+          adj += 1.05; // Multi-card lead is completely unplayable by a 1-card opponent!
         }
       } else if (rightOppCnt === 2) {
+        const pairBelief = rightBelief?.likelyPairProb ?? 0;
         if (action.type === 'PAIR') {
-          if (action.primaryRank <= 11) adj -= 2.4; // Never lead a low/mid pair into a 2-card next opponent!
-          else if (action.primaryRank <= 13) adj -= 0.9;
+          if (action.primaryRank <= 11) adj -= 3.1 + 1.0 * pairBelief;
+          else if (action.primaryRank <= 13) adj -= 1.15 + 0.8 * pairBelief;
         } else if (action.cards.length >= 3) {
-          adj += 0.9; // 3+ card combo cannot be touched by a 2-card opponent!
+          adj += 1.0; // 3+ card combo cannot be touched by a 2-card opponent!
         } else if (action.type === 'SINGLE') {
-          // Forcing singles disrupts a 2-card opponent holding a pair and lets partner intercept
-          adj += action.primaryRank >= 9 ? 0.65 : 0.45;
+          // Forcing singles disrupts a 2-card opponent (especially one believed to hold a Pair!)
+          adj += (action.primaryRank >= 10 ? 0.7 : 0.5) + 0.45 * pairBelief;
         }
       } else if (rightOppCnt === 3) {
-        if (action.type === 'TRIPLE' && action.primaryRank <= 11) {
-          adj -= 1.85;
+        const tripleBelief = rightBelief?.likelyTripleProb ?? 0;
+        if (action.type === 'TRIPLE') {
+          if (action.primaryRank <= 11) adj -= 2.3 + 0.85 * tripleBelief;
+          else if (action.primaryRank <= 13) adj -= 0.9 + 0.5 * tripleBelief;
         } else if (action.cards.length >= 4) {
-          adj += 0.7;
+          adj += 0.85;
+        } else if (tripleBelief >= 0.5) {
+          adj += 0.35;
         }
       } else if (rightOppCnt === 5) {
-        if (action.cards.length === 5 && action.primaryRank <= 9) {
-          adj -= 1.05;
+        const fiveBelief = rightBelief?.likelyFiveCardProb ?? 0;
+        if (action.cards.length === 5 && action.primaryRank <= 10) {
+          adj -= 1.45 + 0.85 * fiveBelief;
+        } else if (action.cards.length >= 6) {
+          adj += 0.7;
         }
       }
-      // Also guard against feeding a 1-2 card leftOpp when partner has many cards
-      if (leftOppCnt === 1 && partnerCnt >= 6 && action.type === 'SINGLE' && action.primaryRank <= 10) {
-        adj -= 1.1;
-      } else if (leftOppCnt === 2 && partnerCnt >= 6 && action.type === 'PAIR' && action.primaryRank <= 10) {
-        adj -= 0.95;
+
+      // Secondary guard against feeding a 1-2 card leftOpp when partner is out or has many cards
+      if (leftOppCnt === 1 && (partnerCnt === 0 || partnerCnt >= 6) && action.type === 'SINGLE' && action.primaryRank <= 11) {
+        adj -= 1.35;
+      } else if (leftOppCnt === 2 && (partnerCnt === 0 || partnerCnt >= 6) && action.type === 'PAIR' && action.primaryRank <= 11) {
+        adj -= 1.25;
       }
     } else if (lastCombo && lastCombo.bombTier === 0) {
-      // Following an ordinary play: avoid burning Jokers on genuinely low singles in the opening phase.
-      // Never penalize playing a standalone Joker over a Q/K/A/2 or when <= 6 turns remain!
+      // Following an ordinary play:
+      // Level-shift-safe Trick-1 Joker overkill guard!
+      // Across ALL Pagat levels (Lv 2..Lv A), levelOrderValue(r, level) <= 10 ALWAYS includes 2..10
+      // and NEVER includes Q, K, A, or Level!
       if (myCnt >= 18 && before.turns >= 7 && minOpp >= 16 && action.type === 'SINGLE') {
-        if (action.primaryRank === 16 && lastCombo.primaryRank <= 10) adj -= 0.5;
-        else if (action.primaryRank === 15 && lastCombo.primaryRank <= 9) adj -= 0.35;
+        if (action.primaryRank === 16 && lastCombo.primaryRank <= 10) {
+          adj -= lastCombo.primaryRank <= 8 ? 0.95 : 0.75;
+        } else if (action.primaryRank === 15 && lastCombo.primaryRank <= 10) {
+          adj -= lastCombo.primaryRank <= 8 ? 0.75 : 0.55;
+        }
+      } else if (
+        !lastByPartner &&
+        before.turns <= 6 &&
+        action.type === 'SINGLE' &&
+        action.primaryRank >= 15 &&
+        lastCombo.primaryRank >= 11 &&
+        after.turns < before.turns
+      ) {
+        // Clean midgame/endgame standalone Joker takeover over Q/K/A/Level to seize lead & shed a turn!
+        let takeoverBonus = 0.75;
+        if (before.turns <= 5) takeoverBonus += 0.35;
+        if (action.primaryRank === 16) takeoverBonus += 0.35; // Unbeatable RJ guarantees lead vs all singles
+        if (lastCombo.primaryRank >= 12) takeoverBonus += 0.25; // Over K / A / Level
+        if (after.bombs >= 1) takeoverBonus += 0.25; // Still holds bomb control after seizing tempo
+        adj += takeoverBonus;
       }
+
       if (myCnt >= 14 && wildsUsed > 0 && action.cards.length <= 2) {
-        adj -= 0.5 * wildsUsed;
+        adj -= 0.55 * wildsUsed;
+      }
+
+      // Seat-order blocking while following leftOpp into a 1-2 card rightOpp
+      if (lastComboSeat === leftOpp) {
+        if (rightOppCnt === 1 && action.type === 'SINGLE') {
+          if (action.primaryRank <= 11) adj -= 1.25;
+          else if (action.primaryRank >= 14) adj += 0.55;
+        } else if (rightOppCnt === 2 && action.type === 'PAIR') {
+          if (action.primaryRank <= 10) adj -= 1.05;
+          else if (action.primaryRank >= 14) adj += 0.45;
+        }
       }
     }
   }
 
   // Reward leaving an unstoppable 1-turn finish!
   if (after.turns === 1 && (after.bombs >= 1 || after.controlCount >= 1)) {
-    adj += 0.6;
+    adj += 0.65;
   }
 
-  // Penalize breaking OR downgrading an existing bomb (e.g. Straight Flush -> 4-Bomb) early/midgame
-  if (!isBomb && minOpp >= 7) {
-    const beforePower = partitionBombPower(before);
-    const afterPower = partitionBombPower(after);
-    if (afterPower < beforePower - 0.05) {
-      adj -= 0.9 * (beforePower - afterPower);
+  // Strongly penalize breaking OR downgrading an existing bomb (e.g. Straight Flush -> 4-Bomb)
+  if (!isBomb && after.turns >= 2) {
+    const beforeBomb = computePartitionBombStats(before);
+    const afterBomb = computePartitionBombStats(after);
+    if (afterBomb.bombPower < beforeBomb.bombPower - 0.05) {
+      const powerDrop = beforeBomb.bombPower - afterBomb.bombPower;
+      if (minOpp >= 7 || (isLeading && minOpp >= 4)) {
+        adj -= 1.65 * powerDrop;
+        if (beforeBomb.maxBombTier >= 3 && afterBomb.maxBombTier < beforeBomb.maxBombTier) {
+          adj -= 0.9; // Fiercely protect Tier-3 Straight Flushes & higher bombs!
+        }
+      } else if (minOpp >= 3 && isLeading) {
+        adj -= 0.85 * powerDrop;
+      }
     }
   }
 
   return adj;
 }
 
-/** Fast neural-guided move choice used inside determinized rollout simulations */
+interface EndgameContext {
+  unseenByLv: Int32Array;
+  unseenWilds: number;
+  maxOppCnt: number;
+  maxOppBomb: { tier: number; rank: number };
+  hasAnyLegalBeat: boolean;
+  hasNonBombBeat: boolean;
+  hasMultiCardNonBombLead: boolean;
+  hasNonPairNonBombLead: boolean;
+  hasNonTripleNonBombLead: boolean;
+  highestLegalSingleRank: number;
+  highestLegalPairRank: number;
+}
+
+function buildEndgameContext(
+  input: SolvePositionInput,
+  unseenPool: Card[],
+  legalMoves: Combo[],
+  rules: RulesConfig
+): EndgameContext {
+  const unseenByLv = new Int32Array(17);
+  const unseenNaturalByRank = new Int32Array(17);
+  let unseenWilds = 0;
+
+  for (const c of unseenPool) {
+    unseenByLv[levelOrderValue(c.rank, input.level)]++;
+    if (isWildCard(c, input.level)) {
+      unseenWilds++;
+    } else {
+      unseenNaturalByRank[c.rank]++;
+    }
+  }
+
+  const rightOpp = nextSeatCCW(input.seat);
+  const leftOpp = prevSeatCCW(input.seat);
+  const maxOppCnt = Math.max(input.handCounts[rightOpp], input.handCounts[leftOpp]);
+
+  // Compute maximum possible bomb ANY active opponent could hold from unseenPool
+  let maxTier = 0;
+  let maxRank = 0;
+
+  if (maxOppCnt >= 4) {
+    if (unseenByLv[15] >= 2 && unseenByLv[16] >= 2) {
+      maxTier = 9;
+      maxRank = 16;
+    } else {
+      // Check N-of-a-kind bombs up to min(maxOppCnt, rules.maxBombSize)
+      const capN = Math.min(maxOppCnt, rules.maxBombSize);
+      for (let r = 2; r <= 14; r++) {
+        const nat = unseenNaturalByRank[r];
+        if (nat === 0) continue;
+        const maxSize = Math.min(capN, nat + unseenWilds);
+        if (maxSize >= 4) {
+          const tier = maxSize === 4 ? 1 : maxSize === 5 ? 2 : maxSize - 2;
+          const lv = levelOrderValue(r as CardRank, input.level);
+          if (tier > maxTier || (tier === maxTier && lv > maxRank)) {
+            maxTier = tier;
+            maxRank = lv;
+          }
+        }
+      }
+
+      // Check Straight Flush (tier 3) if maxOppCnt >= 5 and maxTier <= 3
+      if (maxOppCnt >= 5 && maxTier <= 3) {
+        const suitHasRank = new Set<string>();
+        for (const c of unseenPool) {
+          if (!isWildCard(c, input.level) && c.rank <= 14) {
+            suitHasRank.add(`${c.suit}:${c.rank}`);
+          }
+        }
+        const wins = getStraightWindows(rules.acesHighOnly);
+        for (const suit of SUITS) {
+          for (let wi = wins.length - 1; wi >= 0; wi--) {
+            const win = wins[wi];
+            let missing = 0;
+            for (const rk of win.ranks) {
+              if (!suitHasRank.has(`${suit}:${rk}`)) missing++;
+            }
+            if (missing <= unseenWilds) {
+              if (3 > maxTier || (maxTier === 3 && win.topRank > maxRank)) {
+                maxTier = 3;
+                maxRank = win.topRank;
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let hasNonBombBeat = false;
+  let hasMultiCardNonBombLead = false;
+  let hasNonPairNonBombLead = false;
+  let hasNonTripleNonBombLead = false;
+  let highestLegalSingleRank = 0;
+  let highestLegalPairRank = 0;
+
+  for (const m of legalMoves) {
+    if (m.bombTier === 0) {
+      hasNonBombBeat = true;
+      if (m.cards.length >= 2) hasMultiCardNonBombLead = true;
+      if (m.type !== 'PAIR') hasNonPairNonBombLead = true;
+      if (m.type !== 'TRIPLE') hasNonTripleNonBombLead = true;
+      if (m.type === 'SINGLE' && m.primaryRank > highestLegalSingleRank) {
+        highestLegalSingleRank = m.primaryRank;
+      }
+      if (m.type === 'PAIR' && m.primaryRank > highestLegalPairRank) {
+        highestLegalPairRank = m.primaryRank;
+      }
+    }
+  }
+
+  return {
+    unseenByLv,
+    unseenWilds,
+    maxOppCnt,
+    maxOppBomb: { tier: maxTier, rank: maxRank },
+    hasAnyLegalBeat: legalMoves.length > 0,
+    hasNonBombBeat,
+    hasMultiCardNonBombLead,
+    hasNonPairNonBombLead,
+    hasNonTripleNonBombLead,
+    highestLegalSingleRank,
+    highestLegalPairRank,
+  };
+}
+
+/** Check whether any active opponent can possibly beat `action` with a same-type ordinary play */
+function canOppBeatOrdinary(action: Combo, eg: EndgameContext): boolean {
+  if (action.bombTier > 0) return false;
+  if (eg.maxOppCnt < action.cards.length) return false;
+
+  if (action.type === 'SINGLE') {
+    for (let lv = action.primaryRank + 1; lv <= 16; lv++) {
+      if (eg.unseenByLv[lv] > 0) return true;
+    }
+    return false;
+  }
+  if (action.type === 'PAIR') {
+    for (let lv = action.primaryRank + 1; lv <= 16; lv++) {
+      // Wild cards are already counted inside unseenByLv[14] and cannot substitute for Jokers (lv >= 15).
+      if (lv >= 14) {
+        if (eg.unseenByLv[lv] >= 2) return true;
+      } else if (eg.unseenByLv[lv] >= 1 && eg.unseenByLv[lv] + eg.unseenWilds >= 2) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (action.type === 'TRIPLE' || action.type === 'FULL_HOUSE') {
+    if (action.primaryRank >= 14) return false;
+    for (let lv = action.primaryRank + 1; lv <= 14; lv++) {
+      if (lv === 14) {
+        if (eg.unseenByLv[14] >= 3) return true;
+      } else if (eg.unseenByLv[lv] >= 1 && eg.unseenByLv[lv] + eg.unseenWilds >= 3) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // STRAIGHT / TUBE / PLATE
+  return action.primaryRank < 14;
+}
+
+/** Check whether any active opponent can possibly beat `action` with a bomb */
+function canOppBeatWithBomb(action: Combo, eg: EndgameContext): boolean {
+  if (eg.maxOppBomb.tier === 0) return false;
+  if (action.bombTier === 0) return true;
+  if (eg.maxOppBomb.tier !== action.bombTier) {
+    return eg.maxOppBomb.tier > action.bombTier;
+  }
+  return eg.maxOppBomb.rank > action.primaryRank;
+}
+
+/**
+ * Exact 1–2 ply Endgame Solver check (active when <= 18 unseen cards OR any active seat <= 5 cards).
+ * Detects forced 1-2 checkmates, unstoppable bomb + 1-turn sequences, ordinary-lead traps,
+ * opponent immediate-loss passes, and belief-amplified seat-order blocks.
+ */
+function endgameExactCheck(
+  input: SolvePositionInput,
+  action: Combo | null,
+  remCards: Card[],
+  before: HandPartition,
+  after: HandPartition,
+  eg: EndgameContext,
+  beliefs: [SeatBelief, SeatBelief, SeatBelief, SeatBelief],
+  rules: RulesConfig
+): { adj: number; extraTags: string[]; extraReason: string | null } {
+  const pSeat = partnerSeat(input.seat);
+  const rightOpp = nextSeatCCW(input.seat);
+  const leftOpp = prevSeatCCW(input.seat);
+  const partnerCnt = input.handCounts[pSeat];
+  const rightOppCnt = input.handCounts[rightOpp];
+  const leftOppCnt = input.handCounts[leftOpp];
+  const isLeading = input.lastCombo === null;
+  const lastByPartner = !isLeading && input.lastComboSeat === pSeat;
+  const partnerAlreadyFirst =
+    input.finishOrder.length === 1 && input.finishOrder[0] === pSeat;
+
+  let adj = 0;
+  const extraTags: string[] = [];
+  let extraReason: string | null = null;
+
+  // 1. Immediate 1-Ply Finish
+  if (action !== null && remCards.length === 0) {
+    if (partnerAlreadyFirst) {
+      return {
+        adj: 1.5,
+        extraTags: ['Forced 1-2 Win'],
+        extraReason: 'Exact endgame: empties immediately to lock in a 1-2 double victory.',
+      };
+    }
+    return {
+      adj: 0.9,
+      extraTags: ['Endgame Finish'],
+      extraReason: null,
+    };
+  }
+
+  // 2. Exact 1-Ply Opponent Immediate-Loss Guard on PASS
+  if (action === null) {
+    if (!isLeading && !lastByPartner && eg.hasAnyLegalBeat) {
+      const actorCnt =
+        input.lastComboSeat !== null ? input.handCounts[input.lastComboSeat] : 27;
+      if (actorCnt <= 2) {
+        adj -= input.lastComboSeat === rightOpp ? 3.8 : 2.9;
+        extraReason = `Passing hands ${actorCnt}-card opponent a free lead for an immediate win.`;
+      } else if (
+        rightOppCnt <= 2 &&
+        input.lastCombo !== null &&
+        input.lastCombo.cards.length === rightOppCnt
+      ) {
+        adj -= 3.5;
+        extraReason = `Passing lets ${rightOppCnt}-card next opponent finish uncontested.`;
+      } else if (actorCnt <= 3 && input.lastComboSeat === rightOpp) {
+        adj -= eg.hasNonBombBeat ? 1.8 : 1.1;
+      } else if (actorCnt <= 5 && eg.hasNonBombBeat) {
+        adj -= 0.75;
+      }
+    }
+    return { adj, extraTags, extraReason };
+  }
+
+  // 3. Exact 2-Ply Forced Checkmate Analysis (`remCards` is a single legal combo!)
+  const remCombos = remCards.length <= 10 ? classifyCards(remCards, input.level, rules) : [];
+  if (remCombos.length > 0) {
+    const remBest = remCombos[0]; // Strongest interpretation (bomb first if bomb)
+    const ordinaryBeatable = canOppBeatOrdinary(action, eg);
+    const bombBeatable = canOppBeatWithBomb(action, eg);
+
+    if (!ordinaryBeatable && !bombBeatable) {
+      // 100% MATHEMATICALLY UNSTOPPABLE 2-TURN CHECKMATE!
+      adj += partnerAlreadyFirst ? 2.6 : input.finishOrder.length === 0 ? 2.1 : 1.4;
+      extraTags.push(partnerAlreadyFirst ? 'Forced 1-2 Checkmate' : 'Forced Checkmate');
+      extraReason = `Unstoppable 2-turn checkmate: ${action.label} cannot be beaten, leaving winning ${remBest.label}.`;
+    } else if (action.bombTier > 0) {
+      // Bomb + 1-turn finish (checkmate unless an opponent holds a strictly bigger bomb)
+      const oppsNoBomb =
+        (rightOppCnt < 4 || beliefs[rightOpp].maxBombTier < action.bombTier || beliefs[rightOpp].noBombProb >= 0.75) &&
+        (leftOppCnt < 4 || beliefs[leftOpp].maxBombTier < action.bombTier || beliefs[leftOpp].noBombProb >= 0.75);
+      if (!isLeading && !lastByPartner) {
+        adj += partnerAlreadyFirst ? 2.1 : input.finishOrder.length === 0 ? 1.7 : 1.2;
+        if (oppsNoBomb) adj += 0.4;
+        extraTags.push(partnerAlreadyFirst ? '1-2 Checkmate Bomb' : 'Checkmate Bomb');
+        extraReason = `Seizes control with ${action.label} to finish next turn with ${remBest.label}.`;
+      } else if (isLeading) {
+        const oppCanGoOutOnRem =
+          remBest.bombTier === 0 &&
+          ((rightOppCnt === remBest.cards.length && canOppBeatOrdinary(remBest, eg)) ||
+            (leftOppCnt === remBest.cards.length && canOppBeatOrdinary(remBest, eg)));
+        adj += (partnerAlreadyFirst ? 1.6 : 1.25) + (oppsNoBomb ? 0.45 : 0) + (oppCanGoOutOnRem ? 0.65 : 0);
+        extraTags.push('Checkmate Line');
+        extraReason = `Leads ${action.label} to guarantee the tempo for winning ${remBest.label}.`;
+      }
+    } else if (!ordinaryBeatable) {
+      // Unbeatable ordinary combo + 1-turn finish (only a bomb can stop us)
+      adj += partnerAlreadyFirst ? 1.85 : input.finishOrder.length === 0 ? 1.45 : 1.0;
+      extraTags.push('2-Turn Lock');
+      extraReason = `Controls the trick with unbeatable ${action.label}, threatening ${remBest.label} next turn.`;
+    } else if (isLeading && remBest.bombTier > 0) {
+      // Leading an ordinary card while keeping a bomb for the final turn:
+      // CHECK TRAP: can rightOpp or leftOpp go out IMMEDIATELY on `action` before we drop our bomb?!
+      const rightCanWinNow = rightOppCnt === action.cards.length;
+      const leftCanWinNow = leftOppCnt === action.cards.length;
+      if (rightCanWinNow || leftCanWinNow) {
+        adj -= rightCanWinNow ? 3.2 : 2.2;
+        extraReason = `Danger: leading ${action.label} lets opponent go out before your ${remBest.label} can act!`;
+      } else {
+        // Safe bait: opponent cannot go out on this trick, so we bomb and empty immediately next!
+        adj += partnerAlreadyFirst ? 1.4 : 1.05;
+        extraTags.push('Bomb Trap Win');
+      }
+    }
+  } else if (
+    (partnerAlreadyFirst || input.finishOrder.length === 0) &&
+    before.bombs >= 1 &&
+    before.turns <= 3 &&
+    after.turns <= 2 &&
+    after.bombs >= 1 &&
+    action.bombTier === 0
+  ) {
+    // 4. Exact 3-Turn Unstoppable 1-2 Lock (e.g. Full House + Pair + Bomb -> clean 1st step!)
+    const feedsOpp =
+      isLeading &&
+      ((rightOppCnt === action.cards.length && canOppBeatOrdinary(action, eg)) ||
+        (rightOppCnt === 1 && action.type === 'SINGLE' && action.primaryRank <= 13) ||
+        (rightOppCnt === 2 && action.type === 'PAIR' && action.primaryRank <= 12));
+    if (!feedsOpp) {
+      adj += partnerAlreadyFirst ? 1.05 : 0.7;
+      if (!canOppBeatOrdinary(action, eg)) adj += 0.45;
+      extraTags.push(partnerAlreadyFirst ? '1-2 Lock' : 'Endgame Race');
+    }
+  }
+
+  // 5. Exact 1-Ply Seat-Order Lead & Follow Blocking (amplified by unseen deck & Bayesian beliefs)
+  if (isLeading && action.bombTier === 0) {
+    if (rightOppCnt === 1 && action.type === 'SINGLE') {
+      const oppCanBeat = canOppBeatOrdinary(action, eg);
+      if (!oppCanBeat) {
+        adj += 0.7;
+        extraTags.push('Top Block');
+      } else if (eg.hasMultiCardNonBombLead && action.primaryRank <= 13) {
+        adj -= 1.8;
+      } else if (!eg.hasMultiCardNonBombLead && action.primaryRank < eg.highestLegalSingleRank) {
+        adj -= 2.8; // Must play our highest single when only singles exist!
+      }
+    } else if (rightOppCnt === 2) {
+      const pairBelief = beliefs[rightOpp].likelyPairProb;
+      if (action.type === 'PAIR' && eg.hasNonPairNonBombLead && canOppBeatOrdinary(action, eg)) {
+        if (action.primaryRank <= 11) {
+          adj -= 1.2 + 1.3 * pairBelief;
+        } else if (action.primaryRank <= 13 && pairBelief >= 0.5) {
+          adj -= 1.15;
+        }
+      } else if (action.type === 'SINGLE' && pairBelief >= 0.5) {
+        adj += 0.55;
+        extraTags.push('Belief Block');
+        extraReason =
+          extraReason ??
+          `Exploits pass history: 2-card next opponent likely holds a Pair — forcing a Single blocks them.`;
+      }
+    } else if (rightOppCnt === 3 && action.type === 'TRIPLE') {
+      const tripleBelief = beliefs[rightOpp].likelyTripleProb;
+      if (eg.hasNonTripleNonBombLead && action.primaryRank <= 11 && canOppBeatOrdinary(action, eg)) {
+        adj -= 0.9 + 1.0 * tripleBelief;
+      }
+    } else if (rightOppCnt === 5 && action.cards.length === 5) {
+      const fiveBelief = beliefs[rightOpp].likelyFiveCardProb;
+      if (action.primaryRank <= 10 && fiveBelief >= 0.5) {
+        adj -= 1.05;
+      }
+    }
+  } else if (!isLeading && input.lastComboSeat === leftOpp && action.bombTier === 0) {
+    // Follow-blocking rightOpp when leftOpp tries to feed rightOpp!
+    if (rightOppCnt === 1 && action.type === 'SINGLE') {
+      if (action.primaryRank < eg.highestLegalSingleRank && action.primaryRank <= 12) {
+        adj -= 1.8;
+      } else if (action.primaryRank === eg.highestLegalSingleRank || action.primaryRank >= 14) {
+        adj += 0.95;
+        extraTags.push('Block Next Opp');
+      }
+    } else if (rightOppCnt === 2 && action.type === 'PAIR') {
+      if (action.primaryRank < eg.highestLegalPairRank && action.primaryRank <= 11) {
+        adj -= 1.4;
+      } else if (action.primaryRank === eg.highestLegalPairRank || action.primaryRank >= 14) {
+        adj += 0.8;
+        extraTags.push('Block Next Opp');
+      }
+    }
+  }
+
+  return { adj, extraTags, extraReason };
+}
+
+/**
+ * Ultra-fast cached-partition Grandmaster rollout policy for determinized IS-MCTS playouts.
+ * Uses precomputed hand partitions per seat (zero redundant neural calls per rollout ply)
+ * while enforcing 1-turn wins, 2-turn bomb checkmates, seat-order blocking (顶下家),
+ * safe partner feeding, Trick-1 Joker restraint, and critical endgame bomb defense.
+ */
 function chooseFastRolloutMove(
-  net: GuanDanNeuralNet,
   seat: Seat,
   hand: Card[],
+  part: HandPartition,
   level: LevelRank,
   handCounts: [number, number, number, number],
   lastCombo: Combo | null,
   lastComboSeat: Seat | null,
-  playedCards: Card[],
-  finishOrder: Seat[],
   rules: RulesConfig
 ): Combo | null {
-  const legal = generateLegalMoves(hand, lastCombo, level, rules);
-  if (legal.length === 0) return null;
+  const pSeat = partnerSeat(seat);
+  const rightOpp = nextSeatCCW(seat);
+  const leftOpp = prevSeatCCW(seat);
+  const partnerCnt = handCounts[pSeat];
+  const rightOppCnt = handCounts[rightOpp];
+  const leftOppCnt = handCounts[leftOpp];
+  const minOpp = Math.min(
+    rightOppCnt > 0 ? rightOppCnt : 27,
+    leftOppCnt > 0 ? leftOppCnt : 27
+  );
 
-  const finishing = legal.find((m) => m.cards.length === hand.length);
-  if (finishing) return finishing;
-
-  const candidates: (Combo | null)[] =
-    legal.length > 10 ? filterTopFastCandidates(legal, hand, lastCombo) : legal.slice();
-  if (lastCombo !== null) candidates.push(null);
-
-  const before = partitionHand(hand, level, rules);
-  const ctx: FeatureContext = {
-    seat,
-    hand,
-    level,
-    handCounts,
-    lastCombo,
-    lastComboSeat,
-    playedCards,
-    finishOrder,
-    rules,
-    beforePartition: before,
-  };
-
-  let bestAct: Combo | null = candidates[0];
-  let bestQ = -Infinity;
-  for (const act of candidates) {
-    let postPart: HandPartition;
-    if (act === null) {
-      postPart = before;
-    } else {
-      const used = new Set(act.cards.map((c) => c.id));
-      postPart = partitionHand(
-        hand.filter((c) => !used.has(c.id)),
-        level,
-        rules
-      );
-    }
-    const feat = extractStateActionFeatures(ctx, act, postPart);
-    const pred = net.predict(feat);
-    const score = pred.expectedLevelGain + grandmasterTacticalAdjustment(ctx, act, before, postPart);
-    if (score > bestQ) {
-      bestQ = score;
-      bestAct = act;
+  // 1. Immediate 1-turn finish check (exact!)
+  if (part.turns === 1 && part.groups.length === 1) {
+    const only = part.groups[0];
+    if (canBeatCombo(only, lastCombo)) return only;
+  } else if (hand.length <= 6) {
+    const allOne = classifyCards(hand, level, rules);
+    for (let i = 0; i < allOne.length; i++) {
+      if (canBeatCombo(allOne[i], lastCombo)) return allOne[i];
     }
   }
-  return bestAct;
-}
 
-function filterTopFastCandidates(
-  legal: Combo[],
-  hand: Card[],
-  lastCombo: Combo | null
-): Combo[] {
-  const keep: Combo[] = [];
-  const seenType = new Map<string, number>();
-  // Keep lowest & highest of each combo type plus all multi-card combos & bombs
-  const sorted = legal.slice().sort((a, b) => a.bombTier - b.bombTier || a.primaryRank - b.primaryRank);
-  for (const m of sorted) {
-    if (m.cards.length === hand.length || m.bombTier > 0 || m.cards.length >= 5) {
-      keep.push(m);
-      continue;
-    }
-    const cnt = seenType.get(m.type) ?? 0;
-    if (cnt < 2 || (lastCombo !== null && cnt < 3)) {
-      keep.push(m);
-      seenType.set(m.type, cnt + 1);
-    }
-  }
-  // Also include the highest single/pair/triple
-  for (const t of ['SINGLE', 'PAIR', 'TRIPLE'] as const) {
-    const ofType = sorted.filter((m) => m.type === t);
-    if (ofType.length > 0) {
-      const top = ofType[ofType.length - 1];
-      if (!keep.includes(top)) keep.push(top);
-    }
-  }
-  return keep.slice(0, 12);
-}
-
-interface SeatBelief {
-  /** Soft upper bound on single rank held (if seat passed an opponent's single without yielding to partner) */
-  passedSingleRank: number;
-  /** True if seat is down to 2 cards and passed on a single — strong signal they hold a Pair! */
-  likelyPair2: boolean;
-}
-
-function buildSeatBeliefs(
-  history: PlayRecord[] | undefined,
-  handCounts: [number, number, number, number]
-): [SeatBelief, SeatBelief, SeatBelief, SeatBelief] {
-  const beliefs: [SeatBelief, SeatBelief, SeatBelief, SeatBelief] = [
-    { passedSingleRank: 17, likelyPair2: false },
-    { passedSingleRank: 17, likelyPair2: false },
-    { passedSingleRank: 17, likelyPair2: false },
-    { passedSingleRank: 17, likelyPair2: false },
-  ];
-  if (!history || history.length === 0) return beliefs;
-
-  let activeCombo: Combo | null = null;
-  let activeSeat: Seat | null = null;
-  let activeTrick = -1;
-
-  for (const rec of history) {
-    if (rec.trickNumber !== activeTrick) {
-      activeCombo = null;
-      activeSeat = null;
-      activeTrick = rec.trickNumber;
-    }
-    if (rec.combo !== null) {
-      activeCombo = rec.combo;
-      activeSeat = rec.seat;
-    } else if (activeCombo !== null && activeSeat !== null) {
-      const yieldedToPartner = seatTeam(rec.seat) === seatTeam(activeSeat);
-      if (!yieldedToPartner && activeCombo.bombTier === 0 && activeCombo.type === 'SINGLE') {
-        beliefs[rec.seat].passedSingleRank = Math.min(
-          beliefs[rec.seat].passedSingleRank,
-          activeCombo.primaryRank
-        );
-        if (handCounts[rec.seat] === 2 && rec.remainingAfter === 2) {
-          beliefs[rec.seat].likelyPair2 = true;
+  // 2. FOLLOWING an active trick
+  if (lastCombo !== null) {
+    const lastByPartner = lastComboSeat === pSeat;
+    if (lastByPartner) {
+      // Yield to partner unless we can take over with a clean 2-turn finish on a low partner lead
+      if (lastCombo.primaryRank >= 11 || part.turns > 2) return null;
+      let bestTakeover: Combo | null = null;
+      for (let i = 0; i < part.groups.length; i++) {
+        const g = part.groups[i];
+        if (g.bombTier === 0 && canBeatCombo(g, lastCombo)) {
+          if (!bestTakeover || g.primaryRank < bestTakeover.primaryRank) bestTakeover = g;
         }
       }
+      return bestTakeover;
     }
-  }
-  return beliefs;
-}
 
-/**
- * Pre-sample N belief-constrained determinized unseen-hand deals ONCE so all candidates
- * are evaluated with Common Random Numbers (CRN) reflecting play history!
- */
-function sampleDeterminizedDeals(
-  unseenPool: Card[],
-  mySeat: Seat,
-  myHand: Card[],
-  handCounts: [number, number, number, number],
-  nRollouts: number,
-  seed: number,
-  level: LevelRank,
-  history?: PlayRecord[]
-): [Card[], Card[], Card[], Card[]][] {
-  const rng = mulberry32(seed);
-  const beliefs = buildSeatBeliefs(history, handCounts);
-  const deals: [Card[], Card[], Card[], Card[]][] = [];
+    const actorCnt = lastComboSeat !== null ? handCounts[lastComboSeat] : 27;
 
-  for (let r = 0; r < nRollouts; r++) {
-    const remaining = shuffleCards(unseenPool, rng);
-    const simHands: [Card[], Card[], Card[], Card[]] = [[], [], [], []];
-    simHands[mySeat] = myHand.slice();
+    // 2a. Check planned non-bomb groups that cleanly beat lastCombo without breaking hand structure
+    let bestPlanned: Combo | null = null;
+    const blockRightOnFollow =
+      lastComboSeat === leftOpp &&
+      ((rightOppCnt === 1 && lastCombo.type === 'SINGLE') ||
+        (rightOppCnt === 2 && lastCombo.type === 'PAIR'));
 
-    const otherSeats = ([0, 1, 2, 3] as Seat[]).filter((s) => s !== mySeat && handCounts[s] > 0);
-    // Assign likely-Pair 2-card seats first (~70% of deals when a pair exists in unseen pool)
-    const assigned = new Set<Seat>();
-    for (const s of otherSeats) {
-      if (handCounts[s] === 2 && (beliefs[s].likelyPair2 || rng() < 0.45)) {
-        const byRank = new Map<number, number[]>();
-        for (let i = 0; i < remaining.length; i++) {
-          const rk = remaining[i].rank;
-          if (rk >= 15) continue;
-          const arr = byRank.get(rk) ?? [];
-          arr.push(i);
-          byRank.set(rk, arr);
-        }
-        const pairRanks = [...byRank.entries()].filter(([, idxs]) => idxs.length >= 2);
-        if (pairRanks.length > 0 && (beliefs[s].likelyPair2 ? rng() < 0.78 : rng() < 0.35)) {
-          const [, idxs] = pairRanks[Math.floor(rng() * pairRanks.length)];
-          const i1 = idxs[0];
-          const i2 = idxs[1];
-          simHands[s] = [remaining[i1], remaining[i2]];
-          remaining.splice(Math.max(i1, i2), 1);
-          remaining.splice(Math.min(i1, i2), 1);
-          assigned.add(s);
+    for (let i = 0; i < part.groups.length; i++) {
+      const g = part.groups[i];
+      if (g.bombTier === 0 && canBeatCombo(g, lastCombo)) {
+        if (!bestPlanned) {
+          bestPlanned = g;
+        } else if (blockRightOnFollow) {
+          if (g.primaryRank > bestPlanned.primaryRank) bestPlanned = g;
+        } else if (g.primaryRank < bestPlanned.primaryRank) {
+          bestPlanned = g;
         }
       }
     }
 
-    // Fill remaining seats respecting soft passed-single upper bounds (~80% adherence so surprises stay modeled)
-    const openSeats = otherSeats.filter((s) => !assigned.has(s));
-    const slotsLeft = new Map<Seat, number>(openSeats.map((s) => [s, handCounts[s]]));
-    for (const card of remaining) {
-      const lv = levelOrderValue(card.rank, level);
-      const avail = openSeats.filter((s) => (slotsLeft.get(s) ?? 0) > 0);
-      if (avail.length === 0) break;
-      const preferred = avail.filter((s) => lv <= beliefs[s].passedSingleRank + 1);
-      const poolSeats = preferred.length > 0 && rng() < 0.8 ? preferred : avail;
-      const pickSeat = poolSeats[Math.floor(rng() * poolSeats.length)];
-      simHands[pickSeat].push(card);
-      slotsLeft.set(pickSeat, (slotsLeft.get(pickSeat) ?? 1) - 1);
+    if (bestPlanned) {
+      // Guard early Trick-1 Joker overkill over low singles
+      if (
+        hand.length >= 18 &&
+        part.turns >= 7 &&
+        minOpp >= 16 &&
+        bestPlanned.type === 'SINGLE' &&
+        bestPlanned.primaryRank >= 15 &&
+        lastCombo.primaryRank <= 10
+      ) {
+        return null;
+      }
+      return bestPlanned;
     }
 
-    deals.push(simHands);
+    // 2b. No planned ordinary beat: check urgent defense (actor/rightOpp low cards) or cheap non-bomb break
+    const urgentDefense =
+      actorCnt <= 3 ||
+      (rightOppCnt <= 2 && lastCombo.cards.length === rightOppCnt) ||
+      minOpp <= 5;
+
+    if (urgentDefense || (lastCombo.bombTier === 0 && lastCombo.type === 'SINGLE' && lastCombo.primaryRank <= 11 && part.turns <= 4)) {
+      const legal = generateLegalMoves(hand, lastCombo, level, rules);
+      if (legal.length === 0) return null;
+
+      // Track bomb card IDs so non-critical breaks never destroy our bombs
+      let bombCardIds: Set<number> | null = null;
+      if (part.bombs > 0) {
+        bombCardIds = new Set<number>();
+        for (const g of part.groups) {
+          if (g.bombTier > 0) {
+            for (const c of g.cards) bombCardIds.add(c.id);
+          }
+        }
+      }
+
+      let bestSafeNonBomb: Combo | null = null;
+      let bestAnyNonBomb: Combo | null = null;
+      for (let i = 0; i < legal.length; i++) {
+        const m = legal[i];
+        if (m.bombTier > 0) continue;
+        const breaksBomb = bombCardIds !== null && m.cards.some((c) => bombCardIds!.has(c.id));
+        if (!bestAnyNonBomb) {
+          bestAnyNonBomb = m;
+        } else if (blockRightOnFollow) {
+          if (m.primaryRank > bestAnyNonBomb.primaryRank) bestAnyNonBomb = m;
+        } else if (m.primaryRank < bestAnyNonBomb.primaryRank) {
+          bestAnyNonBomb = m;
+        }
+        if (!breaksBomb) {
+          if (!bestSafeNonBomb) {
+            bestSafeNonBomb = m;
+          } else if (blockRightOnFollow) {
+            if (m.primaryRank > bestSafeNonBomb.primaryRank) bestSafeNonBomb = m;
+          } else if (m.primaryRank < bestSafeNonBomb.primaryRank) {
+            bestSafeNonBomb = m;
+          }
+        }
+      }
+
+      if (bestSafeNonBomb) {
+        if (
+          !(
+            !urgentDefense &&
+            hand.length >= 18 &&
+            bestSafeNonBomb.type === 'SINGLE' &&
+            bestSafeNonBomb.primaryRank >= 15 &&
+            lastCombo.primaryRank <= 10
+          )
+        ) {
+          return bestSafeNonBomb;
+        }
+      }
+      if ((actorCnt <= 2 || (rightOppCnt <= 2 && lastCombo.cards.length === rightOppCnt)) && bestAnyNonBomb) {
+        return bestAnyNonBomb;
+      }
+    }
+
+    // 2c. Check defensive / checkmate bomb from planned bombs (cheapest beating bomb first)
+    let bestBomb: Combo | null = null;
+    for (let i = 0; i < part.groups.length; i++) {
+      const g = part.groups[i];
+      if (g.bombTier > 0 && canBeatCombo(g, lastCombo)) {
+        if (
+          !bestBomb ||
+          g.bombTier < bestBomb.bombTier ||
+          (g.bombTier === bestBomb.bombTier && g.primaryRank < bestBomb.primaryRank)
+        ) {
+          bestBomb = g;
+        }
+      }
+    }
+    if (bestBomb) {
+      if (
+        part.turns === 2 ||
+        actorCnt <= 3 ||
+        (rightOppCnt <= 2 && lastCombo.cards.length === rightOppCnt) ||
+        (minOpp <= 5 && bestBomb.bombTier <= 2)
+      ) {
+        return bestBomb;
+      }
+    }
+
+    return null;
   }
-  return deals;
+
+  // 3. FRESH LEAD (`lastCombo === null`)
+  const nonBombs: Combo[] = [];
+  const bombs: Combo[] = [];
+  for (let i = 0; i < part.groups.length; i++) {
+    const g = part.groups[i];
+    if (g.bombTier > 0) bombs.push(g);
+    else nonBombs.push(g);
+  }
+  bombs.sort((a, b) => a.bombTier - b.bombTier || a.primaryRank - b.primaryRank);
+
+  // 3a. 2-turn Bomb + 1-Ordinary checkmate decision
+  if (part.turns === 2 && bombs.length === 1 && nonBombs.length === 1) {
+    const ord = nonBombs[0];
+    const oppCanWinOnOrd =
+      rightOppCnt === ord.cards.length || leftOppCnt === ord.cards.length;
+    if (oppCanWinOnOrd || minOpp <= 3 || bombs[0].bombTier >= 3) {
+      return bombs[0];
+    }
+    return ord;
+  }
+
+  if (nonBombs.length === 0) {
+    return bombs[0] ?? generateLegalMoves(hand, null, level, rules)[0] ?? null;
+  }
+
+  // 3b. Safe Partner Feeding (when rightOpp does not threaten!)
+  if (partnerCnt > 0 && partnerCnt <= 3 && (rightOppCnt === 0 || rightOppCnt >= 5)) {
+    let bestFeed: Combo | null = null;
+    for (let i = 0; i < nonBombs.length; i++) {
+      const g = nonBombs[i];
+      if (g.cards.length === partnerCnt && g.primaryRank <= 10) {
+        if (!bestFeed || g.primaryRank < bestFeed.primaryRank) bestFeed = g;
+      }
+    }
+    if (bestFeed) return bestFeed;
+  }
+
+  // 3c. Score planned non-bomb leads with seat-order blocking (顶下家) & clean shedding
+  let bestLead = nonBombs[0];
+  let bestScore = -Infinity;
+  for (let i = 0; i < nonBombs.length; i++) {
+    const g = nonBombs[i];
+    let s = 0;
+    if (g.cards.length >= 5) s += 1.05;
+    else if (g.cards.length === 3) s += 0.55;
+    else if (g.cards.length === 2) s += 0.35;
+    s -= g.primaryRank * 0.13;
+    if (hand.length >= 12 && g.primaryRank >= 14 && g.cards.length <= 2) {
+      s -= g.primaryRank >= 15 ? 1.5 : 0.7;
+    }
+
+    if (rightOppCnt === 1) {
+      if (g.cards.length >= 2) s += 4.2;
+      else if (g.primaryRank >= 14) s += 1.6;
+      else s -= 5.2 - g.primaryRank * 0.25; // If only singles exist, picks highest single!
+    } else if (rightOppCnt === 2) {
+      if (g.cards.length >= 3) s += 3.6;
+      else if (g.type === 'SINGLE') s += 2.4;
+      else if (g.type === 'PAIR') {
+        s -= g.primaryRank <= 11 ? 5.2 : g.primaryRank <= 13 ? 2.1 : 0.3;
+      }
+    } else if (rightOppCnt === 3) {
+      if (g.cards.length >= 4) s += 3.0;
+      else if (g.type === 'TRIPLE' && g.primaryRank <= 11) s -= 4.2;
+    } else if (rightOppCnt === 5) {
+      if (g.cards.length >= 6) s += 2.6;
+      else if (g.cards.length === 5 && g.primaryRank <= 10) s -= 2.8;
+    }
+
+    if (s > bestScore) {
+      bestScore = s;
+      bestLead = g;
+    }
+  }
+
+  // If every planned group feeds a 1- or 2-card rightOpp (e.g. only low pairs vs 2-card rightOpp),
+  // break a low pair into a blocking single instead of handing rightOpp an instant win!
+  if (bestScore < -2.2 && rightOppCnt === 2 && bestLead.type === 'PAIR' && bestLead.cards.length >= 2) {
+    const singleOpts = classifyCards([bestLead.cards[0]], level, rules);
+    if (singleOpts.length > 0) return singleOpts[0];
+  }
+
+  return bestLead;
+}
+
+/** Fast inline combo comparison helper avoiding extra imports in the hot rollout loop */
+function canBeatCombo(candidate: Combo, target: Combo | null): boolean {
+  if (!target) return true;
+  if (candidate.bombTier > 0) {
+    if (target.bombTier === 0) return true;
+    if (candidate.bombTier !== target.bombTier) return candidate.bombTier > target.bombTier;
+    return candidate.primaryRank > target.primaryRank;
+  }
+  if (target.bombTier > 0) return false;
+  if (candidate.type !== target.type) return false;
+  return candidate.primaryRank > target.primaryRank;
 }
 
 /**
- * Run `deals.length` determinized Information-Set Monte Carlo simulations on IDENTICAL CRN deals
+ * Run `crnDeals.length` determinized Information-Set Monte Carlo simulations on IDENTICAL CRN deals
  * from the state immediately after `seat` executes `candidateAction`.
+ * Caches each seat's `HandPartition` and only recomputes when that seat actually plays cards.
  */
 function runDeterminizedRollouts(
-  net: GuanDanNeuralNet,
   input: SolvePositionInput,
   candidateAction: Combo | null,
   crnDeals: [Card[], Card[], Card[], Card[]][]
@@ -607,12 +1855,17 @@ function runDeterminizedRollouts(
       crnDeals[r][2].slice(),
       crnDeals[r][3].slice(),
     ];
+    const simParts: [HandPartition | null, HandPartition | null, HandPartition | null, HandPartition | null] = [
+      null,
+      null,
+      null,
+      null,
+    ];
 
     let lastCombo = input.lastCombo;
     let lastComboSeat = input.lastComboSeat;
     let consecutivePasses = 0;
     const finishOrder = input.finishOrder.slice();
-    const playedCards = input.playedCards.slice();
     let currentTurn: Seat = mySeat;
     let done = false;
     const outcome: { winnerTeam: number; winType: '1-2' | '1-3' | '1-4' } = {
@@ -625,9 +1878,18 @@ function runDeterminizedRollouts(
       if (act === null) {
         consecutivePasses++;
       } else {
-        const used = new Set(act.cards.map((c) => c.id));
-        simHands[s] = simHands[s].filter((c) => !used.has(c.id));
-        playedCards.push(...act.cards);
+        if (act.cards.length === 1) {
+          const id0 = act.cards[0].id;
+          simHands[s] = simHands[s].filter((c) => c.id !== id0);
+        } else if (act.cards.length === 2) {
+          const id0 = act.cards[0].id;
+          const id1 = act.cards[1].id;
+          simHands[s] = simHands[s].filter((c) => c.id !== id0 && c.id !== id1);
+        } else {
+          const used = new Set(act.cards.map((c) => c.id));
+          simHands[s] = simHands[s].filter((c) => !used.has(c.id));
+        }
+        simParts[s] = null; // Invalidate only the acting seat's cached partition
         lastCombo = act;
         lastComboSeat = s;
         consecutivePasses = 0;
@@ -687,7 +1949,7 @@ function runDeterminizedRollouts(
     // Execute the candidate action first
     applySimStep(candidateAction);
 
-    // Roll out to hand completion using the trained neural policy
+    // Roll out to hand completion using the cached-partition grandmaster rollout policy
     let steps = 0;
     while (!done && steps < 180) {
       const hc: [number, number, number, number] = [
@@ -696,16 +1958,19 @@ function runDeterminizedRollouts(
         simHands[2].length,
         simHands[3].length,
       ];
+      let part = simParts[currentTurn];
+      if (!part) {
+        part = partitionHand(simHands[currentTurn], input.level, rules);
+        simParts[currentTurn] = part;
+      }
       const act = chooseFastRolloutMove(
-        net,
         currentTurn,
         simHands[currentTurn],
+        part,
         input.level,
         hc,
         lastCombo,
         lastComboSeat,
-        playedCards,
-        finishOrder,
         rules
       );
       applySimStep(act);
@@ -757,9 +2022,10 @@ function explainMove(
   const pSeat = partnerSeat(input.seat);
   const partnerCnt = input.handCounts[pSeat];
   const rightOpp = nextSeatCCW(input.seat);
-  const leftOpp = nextSeatCCW(pSeat);
+  const leftOpp = prevSeatCCW(input.seat);
+  const rightOppCnt = input.handCounts[rightOpp];
   const minOpp = Math.min(
-    input.handCounts[rightOpp] > 0 ? input.handCounts[rightOpp] : 99,
+    rightOppCnt > 0 ? rightOppCnt : 99,
     input.handCounts[leftOpp] > 0 ? input.handCounts[leftOpp] : 99
   );
   const lastByPartner = input.lastCombo !== null && input.lastComboSeat === pSeat;
@@ -784,7 +2050,9 @@ function explainMove(
   // Immediate finishing play!
   if (action.cards.length === input.hand.length) {
     if (input.finishOrder.length === 1 && input.finishOrder[0] === pSeat) {
-      reasoning.push(`Locks in a 1-2 double victory (+${(input.rules ?? PAGAT_MAIN_RULES).promotion12} levels)!`);
+      reasoning.push(
+        `Locks in a 1-2 double victory (+${(input.rules ?? PAGAT_MAIN_RULES).promotion12} levels)!`
+      );
       tags.push('1-2 Victory');
     } else if (input.finishOrder.length === 0) {
       reasoning.push('Finishes 1st to secure the hand win for your partnership!');
@@ -823,16 +2091,32 @@ function explainMove(
     }
   } else {
     if (input.lastCombo === null) {
+      const rightOppThreatens =
+        rightOppCnt > 0 && (rightOppCnt === action.cards.length || rightOppCnt <= 2);
       if (action.cards.length >= 5) {
         reasoning.push(
           `Sheds ${action.cards.length} cards at once, accelerating your race while pressuring opponents.`
         );
         tags.push('Tempo Shed');
-      } else if (partnerCnt > 0 && partnerCnt <= 3 && action.cards.length <= partnerCnt && action.primaryRank <= 9) {
+      } else if (
+        partnerCnt > 0 &&
+        partnerCnt <= 3 &&
+        action.cards.length === partnerCnt &&
+        action.primaryRank <= 10 &&
+        !rightOppThreatens
+      ) {
         reasoning.push(
-          `Feeds a low ${action.type.toLowerCase()} to help partner finish (${partnerCnt} cards left).`
+          `Safely feeds a low ${action.type.toLowerCase()} to help partner finish (${partnerCnt} cards left).`
         );
         tags.push('Feed Partner');
+      } else if (
+        (rightOppCnt === 1 && (action.cards.length >= 2 || action.primaryRank >= 14)) ||
+        (rightOppCnt === 2 && (action.cards.length >= 3 || action.type === 'SINGLE'))
+      ) {
+        reasoning.push(
+          `Blocks the ${rightOppCnt}-card next opponent by avoiding their exact winning combo size.`
+        );
+        tags.push('Block Opp');
       } else if (action.primaryRank <= 8) {
         reasoning.push('Clears a low vulnerability while keeping top cards to recapture lead.');
         tags.push('Probe / Clear');
@@ -870,9 +2154,10 @@ function explainMove(
 }
 
 /**
- * Full ML Strategy Calculator & Solver:
- * Evaluates every legal move with the PyTorch-trained DanZero Residual MLP Q-Network,
- * then refines the top candidates with determinized Information-Set Monte Carlo rollouts.
+ * Full ML Strategy Calculator & Solver (DanZero-v3):
+ * Evaluates every legal move with the PyTorch-trained 128D DanZero Residual MLP Q-Network,
+ * Full Action-History Bayesian Beliefs, Dedicated Exact 1–2 Ply Endgame Solver, and
+ * Belief-Constrained Common-Random-Numbers (CRN) IS-MCTS rollouts.
  */
 export function solvePosition(input: SolvePositionInput): SolverResponse {
   const t0 = performance.now();
@@ -889,6 +2174,25 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
     candidates.push(null); // PASS is always legal when following
   }
 
+  const seatBeliefs = buildSeatBeliefs(input.history, input.handCounts);
+  const passBeliefs = extractPassBeliefs(input.history, input.handCounts);
+
+  const knownIds = new Set<number>([
+    ...input.hand.map((c) => c.id),
+    ...input.playedCards.map((c) => c.id),
+  ]);
+  const unseenPool = createDeck().filter((c) => !knownIds.has(c.id));
+  const activeCounts = input.handCounts.filter((c) => c > 0);
+  const minActiveCnt = activeCounts.length > 0 ? Math.min(...activeCounts) : 27;
+  const totalOtherCards =
+    input.handCounts[0] +
+    input.handCounts[1] +
+    input.handCounts[2] +
+    input.handCounts[3] -
+    input.hand.length;
+  const isEndgame = totalOtherCards <= 18 || unseenPool.length <= 18 || minActiveCnt <= 5;
+  const endgameCtx = isEndgame ? buildEndgameContext(input, unseenPool, legalMoves, rules) : null;
+
   const ctx: FeatureContext = {
     seat: input.seat,
     hand: input.hand,
@@ -898,40 +2202,74 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
     lastComboSeat: input.lastComboSeat,
     playedCards: input.playedCards,
     finishOrder: input.finishOrder,
+    history: input.history,
+    passBeliefs,
     rules,
     beforePartition,
   };
 
-  // Phase 1: Evaluate all legal moves with the trained DanZero-v2 Neural Q-Network + Grandmaster Tactical Prior
+  // Phase 1: Evaluate all legal moves with DanZero-v3 128D Q-Network + Tactical Prior + Exact Endgame Check
   const evaluated = candidates.map((combo) => {
+    let remCards: Card[];
     let postPart: HandPartition;
     if (combo === null) {
+      remCards = input.hand;
       postPart = beforePartition;
     } else {
       const used = new Set(combo.cards.map((c) => c.id));
-      const rem = input.hand.filter((c) => !used.has(c.id));
-      postPart = partitionHand(rem, input.level, rules);
+      remCards = input.hand.filter((c) => !used.has(c.id));
+      postPart = partitionHand(remCards, input.level, rules);
     }
+
     const feat = extractStateActionFeatures(ctx, combo, postPart);
     const pred = net.predict(feat);
     const { reasoning, tags } = explainMove(input, combo, beforePartition, postPart, pred);
 
-    const tacticalAdj = grandmasterTacticalAdjustment(ctx, combo, beforePartition, postPart);
-    const priorScore = clamp(pred.expectedLevelGain + tacticalAdj, -4, 4);
+    const tacticalAdj = grandmasterTacticalAdjustment(
+      ctx,
+      combo,
+      beforePartition,
+      postPart,
+      seatBeliefs
+    );
+    let exactEndgameAdj = 0;
+    if (endgameCtx) {
+      const egRes = endgameExactCheck(
+        input,
+        combo,
+        remCards,
+        beforePartition,
+        postPart,
+        endgameCtx,
+        seatBeliefs,
+        rules
+      );
+      exactEndgameAdj = egRes.adj;
+      for (const t of egRes.extraTags) {
+        if (!tags.includes(t)) tags.unshift(t);
+      }
+      if (egRes.extraReason) {
+        reasoning.unshift(egRes.extraReason);
+      }
+    }
 
-    // Calibrated win probability & Pagat 1-2/1-3/1-4 split derived from priorScore
-    const calWin = calibratedWinProbFromQ(priorScore);
-    const calSplit = calibratedWinSplit(calWin, priorScore);
+    const rawPriorScore = pred.expectedLevelGain + tacticalAdj + exactEndgameAdj;
+    const priorGain = softClamp4(rawPriorScore);
+
+    const calWin = calibratedWinProbFromQ(priorGain);
+    const calSplit = calibratedWinSplit(calWin, priorGain);
 
     return {
       combo,
       pred,
       postPart,
-      priorScore,
-      qValue: priorScore,
+      rawPriorScore,
+      rawScore: rawPriorScore,
+      priorGain,
+      qValue: priorGain,
       neuralScore: pred.expectedLevelGain,
       rolloutWinProb: calWin,
-      expectedLevelGain: priorScore,
+      expectedLevelGain: priorGain,
       prob12: calSplit.p12,
       prob13: calSplit.p13,
       prob14: calSplit.p14,
@@ -942,31 +2280,47 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
     };
   });
 
-  evaluated.sort((a, b) => b.qValue - a.qValue);
+  evaluated.sort(
+    (a, b) =>
+      b.expectedLevelGain - a.expectedLevelGain ||
+      b.rawScore - a.rawScore ||
+      b.neuralScore - a.neuralScore
+  );
 
   // Phase 2: Belief-Constrained Common-Random-Numbers (CRN) IS-MCTS rollouts on viable top candidates!
   let rolloutsExecuted = 0;
-  if (rollouts > 0 && evaluated.length > 1) {
-    const knownIds = new Set<number>([
-      ...input.hand.map((c) => c.id),
-      ...input.playedCards.map((c) => c.id),
-    ]);
-    const unseenPool = createDeck().filter((c) => !knownIds.has(c.id));
-    const minActiveCnt = Math.min(...input.handCounts.filter((c) => c > 0));
-    const isEndgame = minActiveCnt <= 6 || unseenPool.length <= 24;
-    const effRollouts = isEndgame ? Math.min(28, Math.max(rollouts, 20)) : rollouts;
-    const bestPrior = evaluated[0].priorScore;
-    // Never waste rollouts on moves already dominated by > 0.85 levels (wider 1.15 window in critical endgames)
-    const cutoff = isEndgame ? 1.15 : 0.85;
+  const topIsImmediateWin =
+    evaluated.length > 0 &&
+    evaluated[0].combo !== null &&
+    evaluated[0].combo.cards.length === input.hand.length;
+
+  if (rollouts > 0 && evaluated.length > 1 && !topIsImmediateWin) {
+    const effRollouts = isEndgame
+      ? Math.min(44, Math.max(rollouts, 32))
+      : rollouts;
+    const bestRawPrior = evaluated[0].rawPriorScore;
+    // Wider rollout window in sharp endgames; tighter in early game to keep latency snappy
+    const cutoff = isEndgame ? 1.45 : 0.78;
+    const maxK = isEndgame ? Math.min(topKForRollouts, 6) : Math.min(topKForRollouts, 5);
     const viableCount = Math.min(
-      topKForRollouts,
-      evaluated.filter((e) => e.priorScore >= bestPrior - cutoff).length
+      maxK,
+      evaluated.filter((e) => e.rawPriorScore >= bestRawPrior - cutoff).length
     );
     const k = Math.max(1, viableCount);
 
     if (k > 1) {
-      // Sample identical belief-weighted CRN deals ONCE for all k viable candidates!
-      const baseSeed = 1337 + input.hand.length * 31 + input.playedCards.length * 7 + input.level * 13;
+      // Deterministic seed incorporating position state
+      const baseSeed =
+        1337 +
+        input.hand.length * 31 +
+        input.playedCards.length * 7 +
+        input.level * 13 +
+        input.seat * 101 +
+        input.handCounts[0] * 3 +
+        input.handCounts[1] * 5 +
+        input.handCounts[2] * 11 +
+        input.handCounts[3] * 19;
+
       const crnDeals = sampleDeterminizedDeals(
         unseenPool,
         input.seat,
@@ -975,7 +2329,8 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
         effRollouts,
         baseSeed,
         input.level,
-        input.history
+        rules,
+        seatBeliefs
       );
 
       let meanRolloutGain = 0;
@@ -984,7 +2339,7 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
         const item = evaluated[i];
         if (item.combo && item.combo.cards.length === input.hand.length) continue;
 
-        const stats = runDeterminizedRollouts(net, input, item.combo, crnDeals);
+        const stats = runDeterminizedRollouts(input, item.combo, crnDeals);
         rolloutsExecuted += effRollouts;
         item.didRollout = true;
         item.rawRolloutStats = stats;
@@ -994,20 +2349,25 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
 
       if (rolledCount > 0) {
         meanRolloutGain /= rolledCount;
-        // In sharp endgames (<=6 cards), trust CRN rollouts more strongly so forced checkmates & blocks dominate
+        // Stronger CRN rollout weighting in sharp endgames so belief-driven checkmates & blocks dominate
         const advWeight = isEndgame
-          ? 0.55 * (effRollouts / (effRollouts + 8))
-          : 0.32 * (effRollouts / (effRollouts + 10));
-        const advCap = isEndgame ? 1.1 : 0.45;
+          ? 0.65 * (effRollouts / (effRollouts + 6))
+          : 0.30 * (effRollouts / (effRollouts + 10));
+        const advCap = isEndgame ? 1.35 : 0.42;
 
         for (let i = 0; i < k; i++) {
           const item = evaluated[i];
           const stats = item.rawRolloutStats;
           if (!stats) continue;
 
-          // Unified variance-canceled CRN score so rank order, displayed lv, and displayed % W stay strictly monotonic
-          const crnAdv = clamp((stats.expectedLevelGain - meanRolloutGain) * advWeight, -advCap, advCap);
-          const unifiedGain = clamp(item.priorScore + crnAdv, -4, 4);
+          const crnAdv = clamp(
+            (stats.expectedLevelGain - meanRolloutGain) * advWeight,
+            -advCap,
+            advCap
+          );
+          const unifiedRaw = item.rawPriorScore + crnAdv;
+          const unifiedGain = softClamp4(unifiedRaw);
+          item.rawScore = unifiedRaw;
           item.qValue = unifiedGain;
           item.expectedLevelGain = unifiedGain;
 
@@ -1026,23 +2386,33 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
         }
       }
 
-      evaluated.sort((a, b) => b.qValue - a.qValue);
+      evaluated.sort(
+        (a, b) =>
+          b.expectedLevelGain - a.expectedLevelGain ||
+          b.rawScore - a.rawScore ||
+          b.neuralScore - a.neuralScore
+      );
     }
   }
 
-  const toEval = (e: (typeof evaluated)[number]): MoveEvaluation => ({
-    combo: e.combo,
-    qValue: round4(e.qValue),
-    neuralScore: round4(e.neuralScore),
-    rolloutWinProb: round4(clamp(e.rolloutWinProb, 0.01, 0.99)),
-    expectedLevelGain: round4(clamp(e.expectedLevelGain, -4, 4)),
-    prob12: round4(clamp(e.prob12, 0, 1)),
-    prob13: round4(clamp(e.prob13, 0, 1)),
-    prob14: round4(clamp(e.prob14, 0, 1)),
-    postMovePartition: e.postPart,
-    reasoning: e.reasoning,
-    tags: e.tags,
-  });
+  // Strictly guarantee monotonic displayed expectedLevelGain AND rolloutWinProb across #1..#8
+  const toEval = (e: (typeof evaluated)[number]): MoveEvaluation => {
+    const gain = round4(clamp(e.expectedLevelGain, -4, 4));
+    const wp = round4(clamp(calibratedWinProbFromQ(gain), 0.01, 0.99));
+    return {
+      combo: e.combo,
+      qValue: gain,
+      neuralScore: round4(e.neuralScore),
+      rolloutWinProb: wp,
+      expectedLevelGain: gain,
+      prob12: round4(clamp(e.prob12, 0, 1)),
+      prob13: round4(clamp(e.prob13, 0, 1)),
+      prob14: round4(clamp(e.prob14, 0, 1)),
+      postMovePartition: e.postPart,
+      reasoning: e.reasoning,
+      tags: e.tags,
+    };
+  };
 
   const topMoves: MoveEvaluation[] = evaluated.slice(0, 8).map(toEval);
 
@@ -1065,26 +2435,26 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
     if (idx >= 0) {
       matchedEval = toEval(evaluated[idx]);
     } else if (uc !== null) {
-      // Score exact custom combo even if deduplicated differently
       const used = new Set(uc.cards.map((c) => c.id));
-      const postPart = partitionHand(
-        input.hand.filter((c) => !used.has(c.id)),
-        input.level,
-        rules
-      );
+      const remCards = input.hand.filter((c) => !used.has(c.id));
+      const postPart = partitionHand(remCards, input.level, rules);
       const feat = extractStateActionFeatures(ctx, uc, postPart);
       const pred = net.predict(feat);
-      const adj = grandmasterTacticalAdjustment(ctx, uc, beforePartition, postPart);
-      const customScore = clamp(pred.expectedLevelGain + adj, -4, 4);
-      const calW = calibratedWinProbFromQ(customScore);
-      const calSp = calibratedWinSplit(calW, customScore);
+      const adj = grandmasterTacticalAdjustment(ctx, uc, beforePartition, postPart, seatBeliefs);
+      const egAdj = endgameCtx
+        ? endgameExactCheck(input, uc, remCards, beforePartition, postPart, endgameCtx, seatBeliefs, rules)
+            .adj
+        : 0;
+      const customGain = softClamp4(pred.expectedLevelGain + adj + egAdj);
+      const calW = calibratedWinProbFromQ(customGain);
+      const calSp = calibratedWinSplit(calW, customGain);
       const { reasoning, tags } = explainMove(input, uc, beforePartition, postPart, pred);
       matchedEval = {
         combo: uc,
-        qValue: round4(customScore),
+        qValue: round4(customGain),
         neuralScore: round4(pred.expectedLevelGain),
         rolloutWinProb: round4(calW),
-        expectedLevelGain: round4(customScore),
+        expectedLevelGain: round4(customGain),
         prob12: round4(calSp.p12),
         prob13: round4(calSp.p13),
         prob14: round4(calSp.p14),
@@ -1092,7 +2462,7 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
         reasoning,
         tags,
       };
-      idx = evaluated.filter((e) => e.qValue > customScore).length;
+      idx = evaluated.filter((e) => e.expectedLevelGain > customGain).length;
     }
 
     if (matchedEval) {
@@ -1139,7 +2509,7 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
 
 /**
  * Recommend the optimal Return-Tribute card for a winner who received `receivedCard`.
- * Combines Hand Partition optimization, Neural lead value, and Pagat tactical principles.
+ * Combines Hand Partition optimization, bomb-tier preservation, and Pagat tactical principles.
  */
 export function recommendTributeReturn(
   hand: Card[],
@@ -1149,6 +2519,7 @@ export function recommendTributeReturn(
 ): TributeReturnRecommendation[] {
   const legal = getLegalReturnTributeCards(hand, receivedCardId, level, rules);
   const basePart = partitionHand(hand, level, rules);
+  const baseBomb = computePartitionBombStats(basePart);
   const rankCounts = new Map<number, number>();
   for (const c of hand) {
     rankCounts.set(c.rank, (rankCounts.get(c.rank) ?? 0) + 1);
@@ -1164,30 +2535,42 @@ export function recommendTributeReturn(
 
     const rem = hand.filter((c) => c.id !== card.id);
     const post = partitionHand(rem, level, rules);
+    const postBomb = computePartitionBombStats(post);
     const lv = levelOrderValue(card.rank, level);
     const wild = isWildCard(card, level);
     const cnt = rankCounts.get(card.rank) ?? 1;
 
-    // Score: maximize post-return hand strength, avoid giving away bombs/wilds/high control cards/middle connectors (5-10)
+    // Score: maximize post-return hand strength, avoid giving away bombs/SFs/wilds/high control/middle connectors
     let score = (post.score - basePart.score) * 2.2 + post.strength * 4.0;
-    score -= (lv / 16.0) * 2.4; // Prefer returning lower cards
-    if (wild) score -= 9.0;
-    if (lv >= 14) score -= 5.0; // Never give away Jokers or Level cards!
-    if (cnt === 1 && lv <= 9) score += 1.4; // Shedding a low dangling single is ideal!
-    if (cnt >= 4) score -= 4.5; // Don't break a bomb!
-    if (card.rank >= 5 && card.rank <= 10) score -= 0.25; // Slight penalty for feeding opponent straight connectors
+    score -= (lv / 16.0) * 2.4;
+    if (wild) score -= 10.0;
+    if (lv >= 14) score -= 5.5;
+    if (cnt === 1 && lv <= 10 && postBomb.bombPower >= baseBomb.bombPower - 0.05) {
+      score += 1.45; // Shedding a low dangling single that breaks no bombs is ideal!
+    }
+    if (cnt >= 4) score -= 4.8; // Don't break an N-Bomb!
+    if (postBomb.bombPower < baseBomb.bombPower - 0.05) {
+      score -= 4.5 * (baseBomb.bombPower - postBomb.bombPower); // Don't break a Straight Flush or downgrade a bomb!
+    }
+    if (card.rank >= 5 && card.rank <= 10) score -= 0.25;
 
     const reasons: string[] = [];
     if (wild) reasons.push('Avoid giving away a Heart wild card!');
     else if (lv >= 14) reasons.push('High trump/joker control card — strongly keep.');
-    else if (cnt === 1 && post.turns < basePart.turns) {
-      reasons.push(`Eliminates a dangling low single (${formatCard(card)}) and reduces hand turns from ${basePart.turns} to ${post.turns}.`);
+    else if (postBomb.bombPower < baseBomb.bombPower - 0.05) {
+      reasons.push('Would break or downgrade a Straight Flush / Bomb — avoid.');
+    } else if (cnt === 1 && post.turns < basePart.turns) {
+      reasons.push(
+        `Eliminates a dangling low single (${formatCard(card)}) and reduces hand turns from ${basePart.turns} to ${post.turns}.`
+      );
     } else if (cnt === 1) {
       reasons.push(`Clean low singleton (${formatCard(card)}) that preserves all bombs and sequences.`);
     } else if (cnt >= 4) {
       reasons.push(`Would break a ${cnt}-card bomb of ${formatRank(card.rank)}s — avoid.`);
     } else {
-      reasons.push(`Retains ${post.bombs} bomb${post.bombs === 1 ? '' : 's'} and keeps hand at ${post.turns} turns.`);
+      reasons.push(
+        `Retains ${post.bombs} bomb${post.bombs === 1 ? '' : 's'} and keeps hand at ${post.turns} turns.`
+      );
     }
 
     results.push({
@@ -1214,10 +2597,21 @@ export function chooseBotMove(
     state.hands[2].length,
     state.hands[3].length,
   ];
-  const minActiveCnt = Math.min(...handCounts.filter((c) => c > 0));
-  const isEndgame = minActiveCnt <= 6;
+  const activeCounts = handCounts.filter((c) => c > 0);
+  const minActiveCnt = activeCounts.length > 0 ? Math.min(...activeCounts) : 27;
+  const totalOtherCards =
+    handCounts[0] + handCounts[1] + handCounts[2] + handCounts[3] - state.hands[seat].length;
+  const isEndgame = totalOtherCards <= 18 || minActiveCnt <= 5;
+
   const rollouts =
-    difficulty === 'master' ? (isEndgame ? 22 : 14) : difficulty === 'strong' && isEndgame ? 12 : 0;
+    difficulty === 'master'
+      ? isEndgame
+        ? 36
+        : 16
+      : difficulty === 'strong' && isEndgame
+      ? 24
+      : 0;
+
   const solved = solvePosition({
     seat,
     hand: state.hands[seat],
@@ -1230,7 +2624,7 @@ export function chooseBotMove(
     history: state.history,
     rules: state.rules,
     rollouts,
-    topKForRollouts: 5,
+    topKForRollouts: isEndgame ? 6 : 5,
   });
 
   if (difficulty === 'casual' && solved.topMoves.length > 1) {
@@ -1249,12 +2643,22 @@ export function chooseBotMove(
   return solved.recommended.combo;
 }
 
+/**
+ * Strictly monotonic smooth clamp into (-4, +4):
+ * Identity on [-3.2, +3.2], smoothly saturating toward +-4 outside so distinct high-leverage
+ * moves (e.g. immediate win vs 2-turn forced checkmate) never flatten into artificial ties!
+ */
+function softClamp4(x: number): number {
+  if (x > 3.2) return 3.2 + 0.8 * Math.tanh((x - 3.2) / 1.6);
+  if (x < -3.2) return -3.2 + 0.8 * Math.tanh((x + 3.2) / 1.6);
+  return x;
+}
+
 function calibratedWinProbFromQ(expectedGain: number): number {
   return clamp(1 / (1 + Math.exp(-0.62 * expectedGain)), 0.03, 0.97);
 }
 
 function calibratedWinSplit(winProb: number, expectedGain: number) {
-  // Higher positive expected gain shifts conditional win mix toward 1-2 (+4) wins
   const t = clamp((expectedGain + 2) / 5.5, 0.1, 0.9);
   const w12 = 0.25 + 0.45 * t;
   const w13 = 0.42 - 0.15 * t;

@@ -75,7 +75,7 @@ export const RulesAndModelLab: React.FC = () => {
               Inside a Guan Dan AI
             </h2>
             <p className="text-xs text-stone-300 mt-1">
-              A 3Blue1Brown-style 3D Three.js refresher covering 112D state-action vectors, level-invariant encoding, the 127,687-parameter Residual MLP, Trick-1 bomb loss correction, 2v2 duplicate tournaments, and CRN search.
+              A 3Blue1Brown-style 3D Three.js refresher covering level-invariant state-action vectors, the Residual MLP architecture (now scaled to DanZero-v3: 128D → 256H, 166,407 params), Trick-1 bomb loss correction, 2v2 duplicate tournaments, and Bayesian CRN search.
             </p>
           </div>
           <a
@@ -105,10 +105,10 @@ export const RulesAndModelLab: React.FC = () => {
               Trained Machine Learning Engine
             </div>
             <h2 className="font-display text-2xl font-bold text-amber-100 mt-0.5">
-              DanZero-v2 PyTorch RL Model Lab
+              DanZero-v3 PyTorch RL Model Lab
             </h2>
             <p className="text-xs text-stone-300 mt-1">
-              Trained via Two-Stage PyTorch Deep Reinforcement Learning (112D Value/Outcome Calibration + High-Confidence Bradley-Terry Counterfactual Self-Play Expert Iteration) on exact Pagat Guan Dan rules.
+              Trained via Large-Scale PyTorch Self-Play League Deep Reinforcement Learning (128D level-invariant features with bomb-tier, seat-order blocking &amp; pass-history beliefs + 166,407-parameter Double-Q TD(&lambda;) Residual MLP) paired with Bayesian CRN IS-MCTS &amp; an exact endgame solver on official Pagat Guan Dan rules.
             </p>
           </div>
           {modelInfo && (
@@ -172,8 +172,8 @@ export const RulesAndModelLab: React.FC = () => {
                       className="rounded-lg bg-white/5 border border-white/10 p-3 text-xs space-y-1"
                     >
                       <div className="flex justify-between font-mono text-[11px] text-stone-400">
-                        <span>{i === 0 ? 'WarmStart' : `RL Iter ${i}`}</span>
-                        <span>{pt.episode} ep</span>
+                        <span>{i === 0 ? 'WarmStart' : `League ${i}`}</span>
+                        <span>{pt.episode.toLocaleString()} ep</span>
                       </div>
                       <div className="font-mono text-base font-bold text-amber-300">
                         {(pt.winRateVsHeuristic * 100).toFixed(1)}% WR
