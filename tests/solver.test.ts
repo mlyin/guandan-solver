@@ -17,13 +17,15 @@ import {
 
 const weightsPath = path.resolve(process.cwd(), 'shared/ml/weights.json');
 
-describe('PyTorch DanZero-v3 ML Solver, Card Counter & Move Grader', () => {
+describe('PyTorch DanZero-v4 ML Solver, Card Counter & Move Grader', () => {
   it('loads trained 128D PyTorch weights, evaluates moves, and grades user candidate plays', () => {
     expect(fs.existsSync(weightsPath)).toBe(true);
     const weights = JSON.parse(fs.readFileSync(weightsPath, 'utf-8')) as ModelWeightsFile;
+    expect(weights.version).toBe('4.0.0');
     expect(weights.inputDim).toBe(128);
-    expect(weights.trainedEpisodes).toBeGreaterThan(900);
-    expect(weights.benchmark.winRateVsGreedy).toBeGreaterThan(0.85);
+    expect(weights.trainedEpisodes).toBeGreaterThanOrEqual(100000);
+    expect(weights.benchmark.winRateVsGreedy).toBeGreaterThanOrEqual(0.985);
+    expect(weights.benchmark.winRateVsHeuristic).toBeGreaterThanOrEqual(0.64);
 
     setNeuralNetWeights(weights);
 

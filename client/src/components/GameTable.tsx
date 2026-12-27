@@ -1317,7 +1317,7 @@ export const GameTable: React.FC<GameTableProps> = ({
                 </div>
                 <p className="text-xs text-stone-300">
                   {coachLoading
-                    ? 'Evaluating candidate plays with DanZero-v3 + Bayesian CRN rollouts...'
+                    ? 'Evaluating candidate plays with DanZero-v4 + Bayesian CRN & exact PIMC α–β endgame search...'
                     : game.phase === 'HAND_OVER' || game.phase === 'MATCH_OVER'
                     ? 'Hand complete — Auto Coach will resume on the next deal.'
                     : `Waiting for ${room.seats[game.currentTurn].name} — Auto Coach will run automatically on your turn.`}

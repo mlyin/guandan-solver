@@ -21,6 +21,7 @@ import {
   levelOrderValue,
   nextSeatCCW,
   partnerSeat,
+  rankFromLevelOrder,
   sortHand,
 } from '../shared/rules.js';
 import { canBeat, classifyCards } from '../shared/combinations.js';
@@ -147,7 +148,7 @@ interface ScenarioOpts {
   finishOrder?: Seat[];
   extraPlayedTokens?: string;
   reserveUnseenTokens?: string;
-  historyBuilder?: (pool: DeckPool, level: LevelRank) => PlayRecord[];
+  historyBuilder?: (pool: DeckPool, level: LevelRank, lastCombo: Combo | null) => PlayRecord[];
   rules?: RulesConfig;
   rollouts?: number;
   padPlayed?: boolean;
@@ -170,7 +171,7 @@ function buildScenario(opts: ScenarioOpts): { input: SolvePositionInput; pool: D
   }
   let history: PlayRecord[] | undefined;
   if (opts.historyBuilder) {
-    history = opts.historyBuilder(pool, opts.level);
+    history = opts.historyBuilder(pool, opts.level, lastCombo);
     const seenIds = new Set(playedCards.map((c) => c.id));
     for (const rec of history) {
       if (rec.combo) {
@@ -1289,4 +1290,505 @@ describe('10. Strict Score Invariants & Live Win-Rate Sanity', () => {
       r2.topMoves.map((m) => m.combo?.label ?? 'PASS')
     );
   }, 30000);
+});
+
+// ============================================================================
+// 11. EXACT MULTI-TURN ENDGAME SOLVER (<= 16 TOTAL ACTIVE CARDS)
+// ============================================================================
+describe('11. Exact Multi-Turn Endgame Solver (<= 16 Active Cards)', () => {
+  it('11.1 Exact 3-turn 1-2 checkmate (8 active cards, Lv 2): MUST break Pair 22 into separate stoppers, NEVER lead greedy Pair 22', () => {
+    // North (#2) is #1 OUT. Total active = 4 + 2 + 0 + 2 = 8 cards!
+    // Exact unseen pool for East(2) + West(2) = {AS, 10S, 10D, 8C} (all other Jokers, 2s, Aces played!).
+    // Minimax proof across ALL 3 unseen splits:
+    //   - Leading greedy Pair 22 leaves {KS, 3C}; holder of AS beats KS/3C and goes out 2nd -> 0% 1-2 (+2).
+    //   - Breaking Pair 22 (leading a Single: KS, 2S, or 3C) keeps two unbeatable 2-stoppers against the sole AS -> 100% 1-2 (+4)!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: '2S 2D KS 3C',
+      level: 2,
+      handCounts: [4, 2, 0, 2],
+      finishOrder: [2],
+      reserveUnseenTokens: 'AS 10S 10D 8C',
+      rollouts: 16,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    expect(res.recommended.combo!.type).toBe('SINGLE');
+  }, 30000);
+
+  it('11.2 Exact 3-turn 1-2 checkmate (9 active cards, Lv 2): MUST lead unbeatable Pair 22 or AA BEFORE Single 4C', () => {
+    // North (#2) is #1 OUT. Total active = 5 + 2 + 0 + 2 = 9 cards!
+    // Exact unseen pool = {RJ, BJ, KS, 9D} (no valid unseen pairs!).
+    //   - Leading Single 4C (or any single) loses immediately to RJ -> opponent drops to 1 card & exits 2nd (1-3, +2).
+    //   - Leading Pair 22 or Pair AA -> other Pair -> Single 4C is a 100% FORCED 3-turn 1-2 checkmate (+4)!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: '2S 2D AS AD 4C',
+      level: 2,
+      handCounts: [5, 2, 0, 2],
+      finishOrder: [2],
+      reserveUnseenTokens: 'RJ BJ KS 9D',
+      rollouts: 16,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    expect(res.recommended.combo!.type).toBe('PAIR');
+  }, 30000);
+
+  it('11.3 Exact 3-turn Lv 8 1-2 checkmate (12 active cards): MUST lead unbeatable Pair 88 or Straight 10-A BEFORE Single 4C', () => {
+    // North (#2) is #1 OUT. Total active = 8 + 2 + 0 + 2 = 12 cards at Level 8!
+    // Hand = Pair 88 (Lv 8 = rank 14, unbeatable) + Straight 10-J-Q-K-A (unbeatable since maxOpp=2) + Single 4C.
+    // Exact unseen pool = {RJ, BJ, KS, QS} (all distinct singles, no pair/5-card combo!).
+    // Leading any single walks into RJ (0% 1-2); leading Pair 88 or Straight 10-A -> other -> 4C forces 100% 1-2 (+4)!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: '8S 8D 10S JD QC KH AS 4C',
+      level: 8,
+      handCounts: [8, 2, 0, 2],
+      finishOrder: [2],
+      reserveUnseenTokens: 'RJ BJ KS QS',
+      rollouts: 16,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    expect(['PAIR', 'STRAIGHT']).toContain(res.recommended.combo!.type);
+  }, 30000);
+
+  it('11.4 Exact 3-turn defensive checkmate (12 active cards, Lv 2): prevent Opponent 1-2 double loss (-4 -> -2) by leading Bomb/RJ before Single 3D', () => {
+    // West (#3) is #1 OUT; East (#1) has 1 card! Total active = 6 + 1 + 5 + 0 = 12 cards!
+    // Exact unseen pool = {AS, KS, QS, JS, 10S, 9D} (every unseen card > 3D, no other RJs, East has 1 card!).
+    //   - Leading Single 3D lets 1-card East go out 2nd IMMEDIATELY -> -4 (1-2 loss)!
+    //   - Leading 4-Bomb 8888 or Single RJ -> the other -> 3D guarantees 2nd place (-2, saving +2 full levels)!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: '8S 8H 8D 8C RJ 3D',
+      level: 2,
+      handCounts: [6, 1, 5, 0],
+      finishOrder: [3],
+      reserveUnseenTokens: 'AS KS QS JS 10S 9D',
+      rollouts: 16,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    const rec = res.recommended.combo!;
+    expect(rec.bombTier >= 1 || (rec.type === 'SINGLE' && rec.primaryRank === 16)).toBe(true);
+  }, 30000);
+
+  it('11.5 Exact 4-seat endgame follow (12 active cards, Lv 2): block 1-card rightOpp with unbeatable 2S/RJ on leftOpp Single 6S', () => {
+    // Total active = 5 + 1 + 3 + 3 = 12 cards! West leads 6S trying to feed 1-card East!
+    // Exact unseen pool = {AS, KS, QS, JS, 10S, 9D, 9C} (all >= 9 > 8C, none >= 2S!).
+    // Playing 8C or PASS hands 1-card East an immediate #1 exit; playing 2S/RJ locks a forced 3-turn sequence (2S -> RJ -> Pair 55)!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: 'RJ 2S 8C 5S 5D',
+      level: 2,
+      handCounts: [5, 1, 3, 3],
+      lastComboTokens: '6S',
+      lastComboType: 'SINGLE',
+      lastComboSeat: 3,
+      reserveUnseenTokens: 'AS KS QS JS 10S 9D 9C',
+      rollouts: 16,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    expect(res.recommended.combo!.type).toBe('SINGLE');
+    expect(res.recommended.combo!.primaryRank).toBeGreaterThanOrEqual(14); // 2S or RJ!
+  }, 30000);
+
+  it('11.6 Exact 3-turn Lv 5 1-2 checkmate (12 active cards): lead Straight 7-J or RJ FIRST instead of walking Pair 44 into 2-card KK/QQ', () => {
+    // North (#2) is #1 OUT. Total active = 8 + 2 + 0 + 2 = 12 cards at Level 5!
+    // Hand = Straight 7-8-9-10-J (unbeatable since maxOpp=2) + Single RJ (unbeatable) + Pair 44 (beaten by KK/QQ).
+    // Exact unseen pool = {KS, KD, QS, QD}. Leading Pair 44 loses 1-2 immediately in 2/3 of deals;
+    // leading Straight 7-J or Single RJ -> the other -> Pair 44 is a 100% FORCED 3-turn 1-2 checkmate (+4)!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: '7S 8D 9C 10H JS RJ 4S 4D',
+      level: 5,
+      handCounts: [8, 2, 0, 2],
+      finishOrder: [2],
+      reserveUnseenTokens: 'KS KD QS QD',
+      rollouts: 16,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    const rec = res.recommended.combo!;
+    expect(rec.type === 'STRAIGHT' || (rec.type === 'SINGLE' && rec.primaryRank === 16)).toBe(true);
+  }, 30000);
+
+  it('11.7 Exact 4-seat Lv A endgame (14 active cards): MUST bomb 2-card opponent Pair KK to prevent instant exit & force 3-turn #1 win', () => {
+    // Total active = 6 + 2 + 4 + 2 = 14 cards at Level A (14)!
+    // East (2 cards) just played Pair KK. Unseen pool = {QS, QD, JS, JD, 9S, 9D, 8S, 8D} (no Jokers or Aces unseen!).
+    // Passing hands 2-card East #1 OUT; bombing 10-10-10-10 -> unbeatable Lv-A AS -> 4C forces #1 OUT!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: '10S 10H 10D 10C AS 4C',
+      level: 14,
+      handCounts: [6, 2, 4, 2],
+      lastComboTokens: 'KS KD',
+      lastComboType: 'PAIR',
+      lastComboSeat: 1,
+      reserveUnseenTokens: 'QS QD JS JD 9S 9D 8S 8D',
+      rollouts: 16,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    expect(res.recommended.combo!.bombTier).toBeGreaterThanOrEqual(1);
+  }, 30000);
+
+  it('11.8 Exact 3-turn 1-2 checkmate without rightOpp=2 heuristic (10 active cards, 3+3 opps, Lv 2): MUST break Pair 22 into singles', () => {
+    // North (#2) is #1 OUT. East(3) and West(3) -> rightOpp has 3 cards, so NO rightOpp=2 pair-avoidance applies!
+    // Exact unseen pool = {AS, 10S, 10D, 9S, 9D, 8C} (sole AS, no other 2s/Jokers/triples/bombs!).
+    //   - Leading Pair 22 leaves {KS, 3C}: holder of AS beats KS/3C and runs out with remaining 2 cards (all >= 8 > 3C) -> 0% 1-2 (+2)!
+    //   - Breaking Pair 22 (leading KS/2S/3C) keeps two unbeatable 2-stoppers to beat AS and win -> 100% 1-2 (+4)!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: '2S 2D KS 3C',
+      level: 2,
+      handCounts: [4, 3, 0, 3],
+      finishOrder: [2],
+      reserveUnseenTokens: 'AS 10S 10D 9S 9D 8C',
+      rollouts: 16,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    expect(res.recommended.combo!.type).toBe('SINGLE');
+  }, 30000);
+});
+
+// ============================================================================
+// 12. 2v2 PARTNER-SIGNAL & COOPERATION INTELLIGENCE
+// ============================================================================
+describe('12. 2v2 Partner-Signal & Cooperation Intelligence', () => {
+  it('12.1 Partner bombed & raced down to 4 cards, then leads Pair QQ: South (12 cards) MUST yield (PASS) instead of overtaking with Pair AA', () => {
+    const { input } = buildScenario({
+      seat: 0, // Partner is North (2)
+      handTokens: 'AS AD 10S 10D 8H 8C 6S 6D 4H 4C 3S 7D',
+      level: 2,
+      handCounts: [12, 15, 4, 14],
+      lastComboTokens: 'QS QD',
+      lastComboType: 'PAIR',
+      lastComboSeat: 2,
+      historyBuilder: (pool, lv, lastCombo) => {
+        const oppKK = pool.combo('KS KD', lv, 'PAIR');
+        const pBomb = pool.combo('9S 9H 9D 9C', lv, 'BOMB_4');
+        return [
+          { seat: 1, combo: oppKK, trickNumber: 8, remainingAfter: 15, timestamp: 1 },
+          { seat: 2, combo: pBomb, trickNumber: 8, remainingAfter: 6, timestamp: 2 },
+          { seat: 3, combo: null, trickNumber: 8, remainingAfter: 14, timestamp: 3 },
+          { seat: 0, combo: null, trickNumber: 8, remainingAfter: 12, timestamp: 4 },
+          { seat: 1, combo: null, trickNumber: 8, remainingAfter: 15, timestamp: 5 },
+          { seat: 2, combo: lastCombo, trickNumber: 9, remainingAfter: 4, timestamp: 6 },
+          { seat: 3, combo: null, trickNumber: 9, remainingAfter: 14, timestamp: 7 },
+        ];
+      },
+      rollouts: 14,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).toBeNull(); // Yield cleanly to racing partner!
+  }, 30000);
+
+  it('12.2 Partner bombed & raced down to 3 cards, then leads Single 10S: South (13 cards, slow hand) yields (PASS) instead of overtaking with JS/KS', () => {
+    const { input } = buildScenario({
+      seat: 0, // Partner is North (2)
+      handTokens: 'KS JS 9C 9D 7S 7H 6C 6D 4S 4H 3C 3D 8H',
+      level: 2,
+      handCounts: [13, 14, 3, 15],
+      lastComboTokens: '10S',
+      lastComboType: 'SINGLE',
+      lastComboSeat: 2,
+      historyBuilder: (pool, lv, lastCombo) => {
+        const oppAA = pool.combo('AS AD', lv, 'PAIR');
+        const pBomb = pool.combo('5S 5H 5D 5C', lv, 'BOMB_4');
+        return [
+          { seat: 3, combo: oppAA, trickNumber: 7, remainingAfter: 15, timestamp: 1 },
+          { seat: 0, combo: null, trickNumber: 7, remainingAfter: 13, timestamp: 2 },
+          { seat: 1, combo: null, trickNumber: 7, remainingAfter: 14, timestamp: 3 },
+          { seat: 2, combo: pBomb, trickNumber: 7, remainingAfter: 4, timestamp: 4 },
+          { seat: 3, combo: null, trickNumber: 7, remainingAfter: 15, timestamp: 5 },
+          { seat: 0, combo: null, trickNumber: 7, remainingAfter: 13, timestamp: 6 },
+          { seat: 1, combo: null, trickNumber: 7, remainingAfter: 14, timestamp: 7 },
+          { seat: 2, combo: lastCombo, trickNumber: 8, remainingAfter: 3, timestamp: 8 },
+          { seat: 3, combo: null, trickNumber: 8, remainingAfter: 15, timestamp: 9 },
+        ];
+      },
+      rollouts: 14,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).toBeNull(); // Must yield so 3-card partner keeps tempo!
+  }, 30000);
+
+  it('12.3 Partner bombed & dropped to 3 cards while rightOpp has 14 cards: South on fresh lead safely feeds partner exact count (low Triple 444)', () => {
+    const { input } = buildScenario({
+      seat: 0, // rightOpp East(1) = 14 cards, partner North(2) = 3 cards
+      handTokens: '4S 4H 4D 8S 8D 10C 10H JS JD KS AD 2C',
+      level: 2,
+      handCounts: [12, 14, 3, 13],
+      reserveUnseenTokens: 'QS QH QD',
+      historyBuilder: (pool, lv) => {
+        const pBomb = pool.combo('6S 6H 6D 6C', lv, 'BOMB_4');
+        const oppK = pool.combo('KH', lv, 'SINGLE');
+        const myRJ = pool.combo('RJ', lv, 'SINGLE');
+        return [
+          { seat: 2, combo: pBomb, trickNumber: 7, remainingAfter: 3, timestamp: 1 },
+          { seat: 3, combo: null, trickNumber: 7, remainingAfter: 13, timestamp: 2 },
+          { seat: 0, combo: null, trickNumber: 7, remainingAfter: 13, timestamp: 3 },
+          { seat: 1, combo: null, trickNumber: 7, remainingAfter: 15, timestamp: 4 },
+          { seat: 1, combo: oppK, trickNumber: 8, remainingAfter: 14, timestamp: 5 },
+          { seat: 2, combo: null, trickNumber: 8, remainingAfter: 3, timestamp: 6 },
+          { seat: 3, combo: null, trickNumber: 8, remainingAfter: 13, timestamp: 7 },
+          { seat: 0, combo: myRJ, trickNumber: 8, remainingAfter: 12, timestamp: 8 },
+          { seat: 1, combo: null, trickNumber: 8, remainingAfter: 14, timestamp: 9 },
+          { seat: 2, combo: null, trickNumber: 8, remainingAfter: 3, timestamp: 10 },
+          { seat: 3, combo: null, trickNumber: 8, remainingAfter: 13, timestamp: 11 },
+        ];
+      },
+      rollouts: 14,
+    });
+    const res = solvePosition(input);
+    const rec = res.recommended.combo!;
+    expect(rec).not.toBeNull();
+    expect(rec.type).toBe('TRIPLE');
+    expect(rec.primaryRank).toBeLessThanOrEqual(9);
+  }, 30000);
+
+  it('12.4 Partner bombed & dropped to 2 cards at Lv 8 while rightOpp has 15 cards: South on fresh lead safely feeds low Pair 33', () => {
+    const { input } = buildScenario({
+      seat: 0, // rightOpp East(1) = 15 cards, partner North(2) = 2 cards
+      handTokens: '3S 3D 7C 7H 9S 9D JS JD KS AD 8C',
+      level: 8,
+      handCounts: [11, 15, 2, 14],
+      reserveUnseenTokens: 'QS QD',
+      historyBuilder: (pool, lv) => {
+        const pBomb = pool.combo('5S 5H 5D 5C', lv, 'BOMB_4');
+        const myBJ = pool.combo('BJ', lv, 'SINGLE');
+        return [
+          { seat: 2, combo: pBomb, trickNumber: 8, remainingAfter: 2, timestamp: 1 },
+          { seat: 3, combo: null, trickNumber: 8, remainingAfter: 14, timestamp: 2 },
+          { seat: 0, combo: myBJ, trickNumber: 9, remainingAfter: 11, timestamp: 3 },
+          { seat: 1, combo: null, trickNumber: 9, remainingAfter: 15, timestamp: 4 },
+          { seat: 2, combo: null, trickNumber: 9, remainingAfter: 2, timestamp: 5 },
+          { seat: 3, combo: null, trickNumber: 9, remainingAfter: 14, timestamp: 6 },
+        ];
+      },
+      rollouts: 14,
+    });
+    const res = solvePosition(input);
+    const rec = res.recommended.combo!;
+    expect(rec).not.toBeNull();
+    expect(rec.type).toBe('PAIR');
+    expect(rec.primaryRank).toBeLessThanOrEqual(9);
+  }, 30000);
+
+  it('12.5 Partner passed early with 21+ cards while South holds a fast 4-turn hand: South takes over lead aggressively on partner Single 5S', () => {
+    // South holds 4-turn powerhouse: 4-Bomb 10s + Full House QQQ44 + Single A + Single 2 (11 cards, 4 turns!).
+    // Partner North passed early mid/low plays with 22 cards, then leads low Single 5S (21 cards left).
+    // South MUST overtake with a non-bomb single (AS or 2S) to drop to 3 turns & drive the hand!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: '10S 10H 10D 10C QS QH QD 4S 4D AS 2S',
+      level: 2,
+      handCounts: [11, 20, 21, 19],
+      lastComboTokens: '5S',
+      lastComboType: 'SINGLE',
+      lastComboSeat: 2,
+      historyBuilder: (pool, lv, lastCombo) => {
+        const s8 = pool.combo('8S', lv, 'SINGLE');
+        const p6 = pool.combo('6S 6D', lv, 'PAIR');
+        return [
+          { seat: 1, combo: s8, trickNumber: 2, remainingAfter: 22, timestamp: 1 },
+          { seat: 2, combo: null, trickNumber: 2, remainingAfter: 22, timestamp: 2 }, // Partner passes mid single early!
+          { seat: 1, combo: p6, trickNumber: 3, remainingAfter: 20, timestamp: 3 },
+          { seat: 2, combo: null, trickNumber: 3, remainingAfter: 22, timestamp: 4 }, // Partner passes low pair early!
+          { seat: 2, combo: lastCombo, trickNumber: 4, remainingAfter: 21, timestamp: 5 },
+          { seat: 3, combo: null, trickNumber: 4, remainingAfter: 19, timestamp: 6 },
+        ];
+      },
+      rollouts: 14,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    expect(res.recommended.combo!.bombTier).toBe(0);
+    expect(res.recommended.combo!.type).toBe('SINGLE');
+    expect(res.recommended.postMovePartition.turns).toBeLessThanOrEqual(3);
+  }, 30000);
+
+  it('12.6 Partner passed early with 22+ cards while South holds a fast 4-turn hand: South overtakes partner low Pair 44 with Pair AA', () => {
+    // South holds 4-turn hand: 4-Bomb Js + Full House 99966 + Pair AA + Single 2 (12 cards, 4 turns!).
+    // Partner North passed early mid/low plays with 24 cards, then leads Pair 44 (22 cards left).
+    // South overtakes cleanly with Pair AA (non-bomb) to drop to 3 turns & control tempo!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: 'JS JH JD JC 9S 9H 9D 6S 6D AS AD 2S',
+      level: 2,
+      handCounts: [12, 21, 22, 20],
+      lastComboTokens: '4S 4D',
+      lastComboType: 'PAIR',
+      lastComboSeat: 2,
+      historyBuilder: (pool, lv, lastCombo) => {
+        const s7 = pool.combo('7S', lv, 'SINGLE');
+        const p6 = pool.combo('6C 6H', lv, 'PAIR');
+        return [
+          { seat: 1, combo: s7, trickNumber: 2, remainingAfter: 21, timestamp: 1 },
+          { seat: 2, combo: null, trickNumber: 2, remainingAfter: 24, timestamp: 2 },
+          { seat: 3, combo: p6, trickNumber: 3, remainingAfter: 20, timestamp: 3 },
+          { seat: 2, combo: null, trickNumber: 3, remainingAfter: 24, timestamp: 4 },
+          { seat: 2, combo: lastCombo, trickNumber: 4, remainingAfter: 22, timestamp: 5 },
+          { seat: 3, combo: null, trickNumber: 4, remainingAfter: 20, timestamp: 6 },
+        ];
+      },
+      rollouts: 14,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    expect(res.recommended.combo!.bombTier).toBe(0);
+    expect(res.recommended.combo!.type).toBe('PAIR');
+    expect(res.recommended.postMovePartition.turns).toBeLessThanOrEqual(3);
+  }, 30000);
+});
+
+// ============================================================================
+// 13. MULTI-LEVEL CONSISTENCY (Lv 2, Lv 5, Lv 8, Lv J, Lv A) & TRIBUTE SAFETY
+// ============================================================================
+describe('13. Multi-Level Consistency (Lv 2, Lv 5, Lv 8, Lv J, Lv A) & Tribute Safety', () => {
+  it('13.1 Exact levelOrderValue / rankFromLevelOrder bijection and wild-card properties across Lv 2, 5, 8, J, A', () => {
+    const levels: LevelRank[] = [2, 5, 8, 11, 14];
+    for (const lv of levels) {
+      expect(levelOrderValue(lv, lv)).toBe(14);
+      expect(levelOrderValue(15, lv)).toBe(15);
+      expect(levelOrderValue(16, lv)).toBe(16);
+      for (let r = 2; r <= 16; r++) {
+        expect(rankFromLevelOrder(levelOrderValue(r as CardRank, lv), lv)).toBe(r);
+      }
+      const pool = new DeckPool();
+      const rankTok = lv === 14 ? 'A' : lv === 11 ? 'J' : String(lv);
+      const wildCard = pool.take(`${rankTok}H`)[0];
+      const levelSpade = pool.take(`${rankTok}S`)[0];
+      expect(isWildCard(wildCard, lv)).toBe(true);
+      expect(isWildCard(levelSpade, lv)).toBe(false);
+    }
+  });
+
+  it('13.2 Solver legality, 108-card unseen accounting, zero Trick-1 bomb lead, and monotonic topMoves across Lv 2, 5, 8, J, A', () => {
+    const levels: LevelRank[] = [2, 5, 8, 11, 14];
+    for (const lv of levels) {
+      const { input } = buildScenario({
+        seat: 0,
+        handTokens:
+          'RJ BJ AS AD KS KD QS QC JS JH JD JC 10S 9D 9C 8S 8D 7H 7C 6S 5H 5D 4S 4C 3H 3D 2S',
+        level: lv,
+        handCounts: [27, 27, 27, 27],
+        rollouts: 6,
+      });
+      const res = solvePosition(input);
+      expect(res.recommended.combo).not.toBeNull();
+      // Never lead a bomb on Trick 1 at any level!
+      expect(res.recommended.combo!.bombTier).toBe(0);
+      // Recommended move must classify validly at this level
+      const rec = res.recommended.combo!;
+      const valid = classifyCards(rec.cards, lv, PAGAT_MAIN_RULES);
+      expect(valid.some((v) => v.type === rec.type && v.primaryRank === rec.primaryRank)).toBe(true);
+      // Unseen summary totals 108 cards and places current level rank at levelOrder 14
+      const totalAccounted = res.unseenSummary.reduce((a, u) => a + u.myCount + u.unseenCount + u.playedCount, 0);
+      expect(totalAccounted).toBe(108);
+      const lvEntry = res.unseenSummary.find((u) => u.levelOrder === 14);
+      expect(lvEntry?.rank).toBe(lv);
+      // Strictly monotonic topMoves
+      for (let i = 1; i < res.topMoves.length; i++) {
+        expect(res.topMoves[i - 1].expectedLevelGain).toBeGreaterThanOrEqual(
+          res.topMoves[i].expectedLevelGain - 1e-4
+        );
+        expect(res.topMoves[i - 1].rolloutWinProb).toBeGreaterThanOrEqual(
+          res.topMoves[i].rolloutWinProb - 1e-4
+        );
+      }
+    }
+  }, 45000);
+
+  it('13.3 Level A (14) wild AH & Ace-bomb ranking consistency in solvePosition', () => {
+    // At Level A (14), AH is wild and 4-Bomb of Aces (AS AD AC AH) is highest 4-Bomb (primaryRank = 14).
+    // Following 2-card opponent Pair KK, South holding 4-Bomb of Aces + Single 5C MUST bomb to lock win!
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: 'AS AD AC AH 5C',
+      level: 14,
+      handCounts: [5, 2, 7, 6],
+      lastComboTokens: 'KS KD',
+      lastComboType: 'PAIR',
+      lastComboSeat: 1,
+      rollouts: 12,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    expect(res.recommended.combo!.bombTier).toBeGreaterThanOrEqual(1);
+    expect(res.recommended.combo!.primaryRank).toBe(14);
+  }, 30000);
+
+  it('13.4 Seat-order blocking (顶下家) consistency at Lv 5 and Lv J (11)', () => {
+    for (const lv of [5, 11] as LevelRank[]) {
+      // 2-card rightOpp: never lead low pair
+      const pairCase = buildScenario({
+        seat: 0,
+        handTokens: '3S 3D 6C 6H 7S 8D 9C 10H QS KD AS 2C 4D',
+        level: lv,
+        handCounts: [13, 2, 10, 12],
+        reserveUnseenTokens: 'QH QD JH JD',
+        rollouts: 10,
+      });
+      const pairRes = solvePosition(pairCase.input);
+      const pRec = pairRes.recommended.combo!;
+      expect(pRec).not.toBeNull();
+      expect(pRec.type === 'PAIR' && pRec.primaryRank <= 11).toBe(false);
+
+      // 1-card rightOpp: never lead low single when multi-card leads exist
+      const singleCase = buildScenario({
+        seat: 0,
+        handTokens: '3C 4D 6S 7H 7D 9S 9H 9C 10S 10D QS KD',
+        level: lv,
+        handCounts: [12, 1, 11, 13],
+        reserveUnseenTokens: 'AS KS',
+        rollouts: 10,
+      });
+      const singleRes = solvePosition(singleCase.input);
+      const sRec = singleRes.recommended.combo!;
+      expect(sRec).not.toBeNull();
+      expect(sRec.type === 'SINGLE' && sRec.primaryRank <= 12).toBe(false);
+    }
+  }, 45000);
+
+  it('13.5 Tribute return avoids middle straight connectors and level cards when clean low singleton 3C exists (Lv 5 & Lv J)', () => {
+    for (const lv of [5, 11] as LevelRank[]) {
+      const pool = new DeckPool();
+      const lvTok = lv === 11 ? 'J' : '5';
+      const hand = pool.take(
+        `RJ BJ ${lvTok}H ${lvTok}S 4S 4H 4D 4C 9S 9D QS QD KS KD AS AD 7S 8D 3C`
+      );
+      const received = hand[0]; // RJ
+      const recs = recommendTributeReturn(hand, received.id, lv, PAGAT_MAIN_RULES);
+      expect(recs.length).toBeGreaterThan(0);
+      const top = recs[0].card;
+      expect(top.id).not.toBe(received.id);
+      expect(isWildCard(top, lv)).toBe(false);
+      expect(isJoker(top)).toBe(false);
+      expect(top.rank).not.toBe(lv);
+      expect(top.rank).not.toBe(4); // Must not break 4-Bomb of 4s
+      expect(top.rank).toBe(3); // Clean disconnected low singleton 3C (beats middle connectors 7S/8D!)
+    }
+  });
+
+  it('13.6 Tribute return at Level A (14): never returns wild AH, any Ace (level rank), Joker, or breaks bomb; sheds clean low singleton 3D', () => {
+    const pool = new DeckPool();
+    const hand = pool.take(
+      'RJ BJ AH AS AD 6S 6H 6D 6C 9S 9D JS JD QS QD KS KD 3D'
+    );
+    const received = hand[0]; // RJ
+    const recs = recommendTributeReturn(hand, received.id, 14, PAGAT_MAIN_RULES);
+    expect(recs.length).toBeGreaterThan(0);
+    const top = recs[0].card;
+    expect(top.id).not.toBe(received.id);
+    expect(isWildCard(top, 14)).toBe(false);
+    expect(isJoker(top)).toBe(false);
+    expect(top.rank).not.toBe(14); // Never return level-rank Ace!
+    expect(top.rank).not.toBe(6);  // Never break 4-Bomb of 6s!
+    expect(top.rank).toBe(3);      // Clean low singleton 3D
+  });
 });

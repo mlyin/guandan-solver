@@ -11,6 +11,7 @@ dist/
 __pycache__/
 **/__pycache__/
 *.pyc
+ml/checkpoints/
 
 # Large video render caches & local ONNX voice weights
 video/build/

@@ -27,6 +27,8 @@ export interface ModelWeightsFile {
     winRateVsHeuristic: number;
     avgLevelGainVsHeuristic: number;
     doubleWinRateVsHeuristic: number;
+    winRateVsV3?: number;
+    avgLevelGainVsV3?: number;
   };
   trainingHistory: TrainingCheckpoint[];
   featureMean: number[];

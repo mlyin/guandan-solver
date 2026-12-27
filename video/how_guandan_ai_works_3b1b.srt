@@ -3,41 +3,37 @@
 How does a neural network look at twenty-seven Guan Dan cards and choose a winning play? If you took machine learning in college, the core idea is still familiar: turn the board into a vector, and pass it through tunable matrices
 
 2
-00:00:16,540 --> 00:00:25,976
-We encode your hand, every unseen card left in the deck, the active level card, and one candidate play into one hundred twelve numbers
+00:00:16,540 --> 00:00:26,659
+We encode your hand, unseen cards, bomb power, seat-order blocking, pass beliefs, and one candidate play into one hundred twenty-eight numbers
 
 3
-00:00:26,930 --> 00:00:33,459
+00:00:27,610 --> 00:00:34,139
 One clever shortcut: whichever rank matches the current level always maps into slot fourteen
 
 4
-00:00:33,479 --> 00:00:39,438
+00:00:34,159 --> 00:00:40,118
 That makes the network level-invariant—one brain masters every level from two to Ace
 
 5
-00:00:40,390 --> 00:00:48,203
-That vector flows through three hidden layers of two hundred twenty-four neurons, linked by residual skip paths
+00:00:41,070 --> 00:00:49,007
+That vector flows through three hidden layers of two hundred fifty-six neurons, linked by residual skip paths
 
 6
-00:00:48,223 --> 00:00:58,082
-Multiply the matrix sizes, add the biases, and you get exactly one hundred twenty-seven thousand, six hundred eighty-seven trainable weights
+00:00:49,027 --> 00:00:58,570
+Multiply the matrix sizes, add the biases, and you get exactly one hundred sixty-six thousand, four hundred seven trainable weights
 
 7
-00:00:59,030 --> 00:01:06,283
-Early on, the model never saw an expert waste a bomb on trick one—so it wildly overestimated one
+00:00:59,520 --> 00:01:05,585
+Early models never saw a trick-one bomb blunder, so they wildly overestimated it
 
 8
-00:01:06,303 --> 00:01:13,479
-Training on negative blunders with a ranking loss pushes bad bombs down, and lifts true winners
+00:01:05,605 --> 00:01:19,047
+Across one hundred five thousand, five hundred self-play league hands, four-way counterfactual contrast with T D lambda and E M A crushes bad bombs and scales past our heuristic
 
 9
-00:01:14,430 --> 00:01:19,098
-To test it fairly, every head-to-head match is still two-versus-two
+00:01:20,000 --> 00:01:35,943
+To test fairly, we deal the exact same four hands twice in two-versus-two and rotate teams ninety degrees so luck cancels out—ninety-nine percent against greedy, and sixty-nine point two percent against our strong heuristic
 
 10
-00:01:19,118 --> 00:01:32,741
-We deal the exact same four hands twice and rotate the teams ninety degrees, so luck cancels out—ninety-eight point five percent against greedy, and fifty-one percent against our strong heuristic
-
-11
-00:01:33,690 --> 00:01:45,515
-At game time, this network prunes weak plays in under a millisecond, then Common Random Numbers rollouts break close ties—saving your bombs for the play that wins the hand
+00:01:36,890 --> 00:01:53,217
+At game time, DanZero-v4 prunes weak plays in under zero point two milliseconds; Bayesian belief rollouts and an exact alpha-beta endgame solver break close ties—saving your bombs for the play that wins the hand

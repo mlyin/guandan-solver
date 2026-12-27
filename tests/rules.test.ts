@@ -9,9 +9,12 @@ import {
 } from '../shared/types.js';
 import {
   createDeck,
+  getLegalReturnTributeCards,
   getLegalTributeCards,
+  isWildCard,
   levelOrderValue,
   nextSeatCCW,
+  rankFromLevelOrder,
 } from '../shared/rules.js';
 import {
   canBeat,
@@ -302,6 +305,413 @@ describe('Pagat Guan Dan Rules Engine', () => {
     for (const m of leadMoves) {
       const checked = classifyCards(m.cards, state.currentLevel);
       expect(checked.some((c) => c.type === m.type && c.primaryRank === m.primaryRank)).toBe(true);
+    }
+  });
+
+  it('enforces Level A clearing rules: 1-2 & 1-3 clear under main rules, only12WinsLevelA blocks 1-3, 1-4 increments aceAttempts', () => {
+    const base = createMatch(PAGAT_MAIN_RULES, () => 0.15);
+
+    // A) Declarer Team 0 on Level A wins 1-2 -> MATCH_OVER, matchWinner = 0
+    let st12: GameState = {
+      ...base,
+      declarers: 0,
+      teamLevels: [14, 10],
+      aceAttempts: [1, 0],
+      currentLevel: 14,
+      finishOrder: [0],
+      hands: [[], [mk(7, 'S')], [mk(9, 'S')], [mk(8, 'S')]],
+      currentTurn: 2,
+      lastCombo: null,
+      lastComboSeat: null,
+    };
+    st12 = applyPlay(st12, 2, classifyCards([st12.hands[2][0]], 14)[0]);
+    expect(st12.phase).toBe('MATCH_OVER');
+    expect(st12.matchWinner).toBe(0);
+    expect(st12.lastHandSummary?.winType).toBe('1-2');
+
+    // B) Declarer Team 0 on Level A wins 1-3 under PAGAT_MAIN_RULES (only12WinsLevelA: false) -> MATCH_OVER!
+    let st13Main: GameState = {
+      ...base,
+      declarers: 0,
+      teamLevels: [14, 10],
+      aceAttempts: [0, 0],
+      currentLevel: 14,
+      finishOrder: [0, 1], // South 1st, East 2nd
+      hands: [[], [], [mk(9, 'S')], [mk(8, 'S')]],
+      currentTurn: 2, // North finishes 3rd -> 1-3 win!
+      lastCombo: null,
+      lastComboSeat: null,
+    };
+    st13Main = applyPlay(st13Main, 2, classifyCards([st13Main.hands[2][0]], 14)[0]);
+    expect(st13Main.phase).toBe('MATCH_OVER');
+    expect(st13Main.matchWinner).toBe(0);
+    expect(st13Main.lastHandSummary?.winType).toBe('1-3');
+
+    // C) Same 1-3 win under variant only12WinsLevelA: true -> does NOT win match, increments aceAttempts!
+    let st13Var: GameState = {
+      ...base,
+      rules: { ...PAGAT_MAIN_RULES, only12WinsLevelA: true },
+      declarers: 0,
+      teamLevels: [14, 10],
+      aceAttempts: [0, 0],
+      currentLevel: 14,
+      finishOrder: [0, 1],
+      hands: [[], [], [mk(9, 'S')], [mk(8, 'S')]],
+      currentTurn: 2,
+      lastCombo: null,
+      lastComboSeat: null,
+    };
+    st13Var = applyPlay(st13Var, 2, classifyCards([st13Var.hands[2][0]], 14)[0]);
+    expect(st13Var.phase).toBe('HAND_OVER');
+    expect(st13Var.matchWinner).toBeNull();
+    expect(st13Var.teamLevels[0]).toBe(14);
+    expect(st13Var.aceAttempts[0]).toBe(1);
+    expect(st13Var.declarers).toBe(0);
+
+    // D) Declarer Team 0 on Level A wins 1-4 (attempt 1 -> 2) -> stays on A, aceAttempts increments
+    let st14: GameState = {
+      ...base,
+      declarers: 0,
+      teamLevels: [14, 8],
+      aceAttempts: [1, 0],
+      currentLevel: 14,
+      finishOrder: [0, 1], // South 1st, East 2nd
+      hands: [[], [], [mk(3, 'S')], [mk(10, 'S')]],
+      currentTurn: 3, // West finishes 3rd -> South(1)-North(4) = 1-4!
+      lastCombo: null,
+      lastComboSeat: null,
+    };
+    st14 = applyPlay(st14, 3, classifyCards([st14.hands[3][0]], 14)[0]);
+    expect(st14.phase).toBe('HAND_OVER');
+    expect(st14.matchWinner).toBeNull();
+    expect(st14.lastHandSummary?.winType).toBe('1-4');
+    expect(st14.teamLevels[0]).toBe(14);
+    expect(st14.aceAttempts[0]).toBe(2);
+    expect(st14.declarers).toBe(0);
+  });
+
+  it('requires being declarer on Level A to clear the match (non-declarer on A winning 1-2 only captures declarership)', () => {
+    const base = createMatch(PAGAT_MAIN_RULES, () => 0.19);
+    let st: GameState = {
+      ...base,
+      declarers: 1, // Team 1 is declarer on Level 12, while Team 0 is already on Level A!
+      teamLevels: [14, 12],
+      aceAttempts: [0, 0],
+      currentLevel: 12,
+      finishOrder: [0],
+      hands: [[], [mk(6, 'S')], [mk(10, 'S')], [mk(7, 'S')]],
+      currentTurn: 2, // North finishes 2nd -> Team 0 wins 1-2 while NOT declarer!
+      lastCombo: null,
+      lastComboSeat: null,
+    };
+    st = applyPlay(st, 2, classifyCards([st.hands[2][0]], 12)[0]);
+    expect(st.phase).toBe('HAND_OVER');
+    expect(st.matchWinner).toBeNull();
+    expect(st.declarers).toBe(0);
+    expect(st.teamLevels[0]).toBe(14);
+    expect(st.aceAttempts[0]).toBe(0);
+  });
+
+  it('enforces 3-attempt Level A reset across non-consecutive losses and demotion variants (2, K, opponents)', () => {
+    const base = createMatch(PAGAT_MAIN_RULES, () => 0.21);
+
+    // Variant '2': Team 0 on A already has 2 prior (non-consecutive) failures and loses hand to Team 1 (non-Ace finish)
+    let st2: GameState = {
+      ...base,
+      declarers: 0,
+      teamLevels: [14, 9],
+      aceAttempts: [2, 0],
+      currentLevel: 14,
+      finishOrder: [1], // East 1st (non-Aces finish)
+      firstFinisherLastCombo: classifyCards([mk(13, 'S')], 14)[0],
+      hands: [[mk(4, 'S')], [], [mk(5, 'S')], [mk(10, 'S')]],
+      currentTurn: 3, // West finishes 2nd -> Team 1 wins 1-2!
+      lastCombo: null,
+      lastComboSeat: null,
+    };
+    st2 = applyPlay(st2, 3, classifyCards([st2.hands[3][0]], 14)[0]);
+    expect(st2.lastHandSummary?.demotedTeam).toBe(0);
+    expect(st2.teamLevels[0]).toBe(2);
+    expect(st2.aceAttempts[0]).toBe(0);
+    expect(st2.teamLevels[1]).toBe(13); // Team 1 promoted 9 -> 13 (+4)
+    expect(st2.declarers).toBe(1);
+
+    // Variant 'K': 3rd failed Level A attempt demotes to K (13)
+    let stK: GameState = {
+      ...st2,
+      rules: { ...PAGAT_MAIN_RULES, threeFailedADemotion: 'K' },
+      declarers: 0,
+      teamLevels: [14, 7],
+      aceAttempts: [2, 0],
+      phase: 'PLAYING',
+      finishOrder: [0, 1],
+      hands: [[], [], [mk(3, 'S')], [mk(10, 'S')]],
+      currentTurn: 3,
+      lastCombo: null,
+      lastComboSeat: null,
+    };
+    stK = applyPlay(stK, 3, classifyCards([stK.hands[3][0]], 14)[0]);
+    expect(stK.lastHandSummary?.demotedTeam).toBe(0);
+    expect(stK.teamLevels[0]).toBe(13);
+    expect(stK.aceAttempts[0]).toBe(0);
+
+    // Variant 'opponents': 3rd failed Level A attempt demotes to opponents' level (7)
+    let stOpp: GameState = {
+      ...st2,
+      rules: { ...PAGAT_MAIN_RULES, threeFailedADemotion: 'opponents' },
+      declarers: 0,
+      teamLevels: [14, 7],
+      aceAttempts: [2, 0],
+      phase: 'PLAYING',
+      finishOrder: [0, 1],
+      hands: [[], [], [mk(3, 'S')], [mk(10, 'S')]],
+      currentTurn: 3,
+      lastCombo: null,
+      lastComboSeat: null,
+    };
+    stOpp = applyPlay(stOpp, 3, classifyCards([stOpp.hands[3][0]], 14)[0]);
+    expect(stOpp.lastHandSummary?.demotedTeam).toBe(0);
+    expect(stOpp.teamLevels[0]).toBe(7);
+    expect(stOpp.aceAttempts[0]).toBe(0);
+  });
+
+  it('deterministically verifies Anti-Tribute (2 Red Jokers) for 1-2 (single loser & split losers) and 1-3/1-4 wins', () => {
+    const base = createMatch(PAGAT_MAIN_RULES, () => 0.11);
+    const makeHandOver = (winType: '1-2' | '1-3' | '1-4', finishOrder: [0|1|2|3, 0|1|2|3, 0|1|2|3, 0|1|2|3]): GameState => ({
+      ...base,
+      declarers: 0,
+      teamLevels: [6, 2],
+      phase: 'HAND_OVER',
+      lastHandSummary: {
+        handNumber: 1,
+        level: 2,
+        declarersBefore: null,
+        finishOrder,
+        winnerTeam: 0,
+        winType,
+        promotion: winType === '1-2' ? 4 : winType === '1-3' ? 2 : 1,
+        demotedTeam: null,
+        teamLevelsAfter: [6, 2],
+        matchWinner: null,
+      },
+    });
+
+    // Search deterministic seeds to hit ALL 4 concrete Anti-Tribute & non-Anti-Tribute cases cleanly
+    let saw12SingleLoser2RJ = false;
+    let saw12SplitLosers2RJ = false;
+    let saw13Fourth2RJ = false;
+    let saw13Fourth1RJStillPays = false;
+    let saw14PartnerTribute = false;
+
+    const seededRng = (seed: number) => {
+      let a = seed >>> 0;
+      return () => {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+
+    const ho12 = makeHandOver('1-2', [0, 2, 1, 3]);
+    const ho13 = makeHandOver('1-3', [0, 1, 2, 3]);
+    const ho14 = makeHandOver('1-4', [0, 1, 3, 2]); // North(2) is 4th & South(0)'s partner!
+
+    for (let s = 1; s <= 400; s++) {
+      if (!saw12SingleLoser2RJ || !saw12SplitLosers2RJ) {
+        const next12 = dealNextHand(ho12, seededRng(s));
+        const rjE = next12.hands[1].filter((c) => c.rank === 16).length;
+        const rjW = next12.hands[3].filter((c) => c.rank === 16).length;
+        if (rjE === 2 || rjW === 2) {
+          expect(next12.tribute?.antiTribute).toBe(true);
+          expect(next12.phase).toBe('PLAYING');
+          expect(next12.currentTurn).toBe(0); // 1st place leads on anti-tribute!
+          saw12SingleLoser2RJ = true;
+        } else if (rjE === 1 && rjW === 1) {
+          expect(next12.tribute?.antiTribute).toBe(true);
+          expect(next12.phase).toBe('PLAYING');
+          expect(next12.currentTurn).toBe(0);
+          saw12SplitLosers2RJ = true;
+        }
+      }
+      if (!saw13Fourth2RJ || !saw13Fourth1RJStillPays) {
+        const next13 = dealNextHand(ho13, seededRng(s + 1000));
+        const rj4 = next13.hands[3].filter((c) => c.rank === 16).length;
+        if (rj4 === 2) {
+          expect(next13.tribute?.antiTribute).toBe(true);
+          expect(next13.phase).toBe('PLAYING');
+          expect(next13.currentTurn).toBe(0);
+          saw13Fourth2RJ = true;
+        } else if (rj4 === 1) {
+          expect(next13.tribute?.antiTribute).toBe(false);
+          expect(next13.phase).toBe('TRIBUTE_PAY');
+          expect(next13.tribute?.liableSeats).toEqual([3]);
+          const legal = getLegalTributeCards(next13.hands[3], next13.currentLevel);
+          expect(legal.every((c) => c.rank === 16)).toBe(true); // Must pay the single RJ!
+          saw13Fourth1RJStillPays = true;
+        }
+      }
+      if (!saw14PartnerTribute) {
+        const next14 = dealNextHand(ho14, seededRng(s + 2000));
+        if (!next14.tribute?.antiTribute) {
+          expect(next14.phase).toBe('TRIBUTE_PAY');
+          expect(next14.tribute?.liableSeats).toEqual([2]); // Partner in 4th pays 1st!
+          expect(next14.tribute?.receivers).toEqual([0]);
+          const legal = getLegalTributeCards(next14.hands[2], next14.currentLevel);
+          let st = submitTributePay(next14, 2, legal[0].id);
+          expect(st.phase).toBe('TRIBUTE_RETURN');
+          const rec = st.tribute!.paid[0];
+          const ret = st.hands[0].find((c) => c.id !== rec.card.id)!;
+          st = submitTributeReturn(st, 0, ret.id);
+          expect(st.phase).toBe('PLAYING');
+          expect(st.currentTurn).toBe(2); // 4th-place tribute payer leads!
+          saw14PartnerTribute = true;
+        }
+      }
+      if (
+        saw12SingleLoser2RJ &&
+        saw12SplitLosers2RJ &&
+        saw13Fourth2RJ &&
+        saw13Fourth1RJStillPays &&
+        saw14PartnerTribute
+      ) {
+        break;
+      }
+    }
+
+    expect(saw12SingleLoser2RJ).toBe(true);
+    expect(saw12SplitLosers2RJ).toBe(true);
+    expect(saw13Fourth2RJ).toBe(true);
+    expect(saw13Fourth1RJStillPays).toBe(true);
+    expect(saw14PartnerTribute).toBe(true);
+  });
+
+  it('deterministically exercises Tied 1-2 Tribute Choice (TRIBUTE_PICK) and Tied Lead Choice (TRIBUTE_LEAD_CHOICE)', () => {
+    const base = createMatch(PAGAT_MAIN_RULES, () => 0.31);
+    const ho12: GameState = {
+      ...base,
+      declarers: 0,
+      teamLevels: [8, 2],
+      phase: 'HAND_OVER',
+      lastHandSummary: {
+        handNumber: 1,
+        level: 2,
+        declarersBefore: null,
+        finishOrder: [0, 2, 1, 3], // South 1st, North 2nd; East(1) & West(3) pay tribute!
+        winnerTeam: 0,
+        winType: '1-2',
+        promotion: 4,
+        demotedTeam: null,
+        teamLevelsAfter: [8, 2],
+        matchWinner: null,
+      },
+    };
+
+    const seededRng = (seed: number) => {
+      let a = seed >>> 0;
+      return () => {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+
+    let exercisedTiedFlow = false;
+    for (let s = 1; s <= 400; s++) {
+      let st = dealNextHand(ho12, seededRng(s));
+      if (st.phase !== 'TRIBUTE_PAY') continue;
+
+      const leg1 = getLegalTributeCards(st.hands[1], st.currentLevel);
+      const leg3 = getLegalTributeCards(st.hands[3], st.currentLevel);
+      const v1 = levelOrderValue(leg1[0].rank, st.currentLevel);
+      const v3 = levelOrderValue(leg3[0].rank, st.currentLevel);
+      if (v1 !== v3) continue; // Wait for an exact equal-rank tribute deal!
+
+      // Pay both equal-rank tributes -> MUST enter TRIBUTE_PICK!
+      st = submitTributePay(st, 1, leg1[0].id);
+      expect(st.phase).toBe('TRIBUTE_PAY');
+      st = submitTributePay(st, 3, leg3[0].id);
+      expect(st.phase).toBe('TRIBUTE_PICK');
+      expect(st.tribute?.tiedRankChoiceSeat).toBe(0); // 1st place (South) picks!
+      expect(st.currentTurn).toBe(0);
+
+      // South picks the second paid card (from West, seat 3); North receives East's card
+      const pickedCard = st.tribute!.paid[1].card;
+      st = submitTributePick(st, 0, pickedCard.id);
+      expect(st.phase).toBe('TRIBUTE_RETURN');
+      expect(st.tribute?.paid.find((p) => p.toSeat === 0)?.card.id).toBe(pickedCard.id);
+      expect(st.hands[0].length).toBe(28);
+      expect(st.hands[2].length).toBe(28);
+
+      // Both winners return an unwanted card -> MUST enter TRIBUTE_LEAD_CHOICE!
+      const ret0 = st.hands[0].find((c) => c.id !== pickedCard.id)!;
+      st = submitTributeReturn(st, 0, ret0.id);
+      expect(st.phase).toBe('TRIBUTE_RETURN');
+      const northRec = st.tribute!.paid.find((p) => p.toSeat === 2)!.card;
+      const ret2 = st.hands[2].find((c) => c.id !== northRec.id)!;
+      st = submitTributeReturn(st, 2, ret2.id);
+
+      expect(st.phase).toBe('TRIBUTE_LEAD_CHOICE');
+      expect(st.tribute?.tiedLeadChoiceSeat).toBe(1);
+      expect(st.currentTurn).toBe(1);
+
+      // Losers choose West (seat 3) to lead -> enters PLAYING with seat 3 leading and all 27 cards!
+      st = submitTributeLeadChoice(st, 1, 3);
+      expect(st.phase).toBe('PLAYING');
+      expect(st.currentTurn).toBe(3);
+      expect(st.tribute?.openingLeader).toBe(3);
+      expect(st.hands.every((h) => h.length === 27)).toBe(true);
+
+      exercisedTiedFlow = true;
+      break;
+    }
+
+    expect(exercisedTiedFlow).toBe(true);
+  });
+
+  it('excludes Heart wild cards from legal tributes and enforces returnTributeMaxTen variant', () => {
+    // At Lv 8, hand holds two 8H wilds, one 8S level card, and low cards -> MUST pay 8S, never 8H!
+    const handLv8 = [mk(8, 'H', 0), mk(8, 'H', 1), mk(8, 'S', 0), mk(14, 'S', 0), mk(3, 'C', 0)];
+    const legalTrib = getLegalTributeCards(handLv8, 8);
+    expect(legalTrib).toHaveLength(1);
+    expect(legalTrib[0].rank).toBe(8);
+    expect(legalTrib[0].suit).toBe('S');
+    expect(isWildCard(legalTrib[0], 8)).toBe(false);
+
+    // At Lv A (14), hand holds AH wild + KS + 10D -> MUST pay KS (not AH wild!)
+    const handLvA = [mk(14, 'H', 0), mk(13, 'S', 0), mk(10, 'D', 0)];
+    const legalTribA = getLegalTributeCards(handLvA, 14);
+    expect(legalTribA).toHaveLength(1);
+    expect(legalTribA[0].rank).toBe(13);
+
+    // Return tribute with returnTributeMaxTen: true excludes received card, wilds, jokers, and >10
+    const received = mk(16, 'J', 0);
+    const winnerHand = [received, mk(15, 'J', 0), mk(8, 'H', 0), mk(14, 'S', 0), mk(11, 'D', 0), mk(10, 'C', 0), mk(4, 'S', 0)];
+    const legalRet = getLegalReturnTributeCards(winnerHand, received.id, 8, {
+      ...PAGAT_MAIN_RULES,
+      returnTributeMaxTen: true,
+    });
+    expect(legalRet.map((c) => c.rank).sort((a, b) => a - b)).toEqual([4, 10]);
+  });
+
+  it('maintains exact levelOrderValue/rankFromLevelOrder bijection across Lv 2, Lv 5, Lv 8, Lv J, Lv A', () => {
+    const levels: LevelRank[] = [2, 5, 8, 11, 14];
+    for (const lv of levels) {
+      const seen = new Set<number>();
+      for (let r = 2; r <= 16; r++) {
+        const order = levelOrderValue(r as CardRank, lv);
+        expect(order).toBeGreaterThanOrEqual(2);
+        expect(order).toBeLessThanOrEqual(16);
+        seen.add(order);
+        expect(rankFromLevelOrder(order, lv)).toBe(r);
+      }
+      expect(seen.size).toBe(15);
+      expect(levelOrderValue(lv, lv)).toBe(14);
+      expect(levelOrderValue(15, lv)).toBe(15);
+      expect(levelOrderValue(16, lv)).toBe(16);
     }
   });
 });

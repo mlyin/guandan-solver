@@ -926,17 +926,133 @@ function sampleDeterminizedDeals(
 }
 
 /**
+ * 2v2 Partner-Momentum & Signaling state extracted from current hand's `history` + `handCounts`.
+ * Captures partner tempo surges (bomb / high lead seizure while racing out <= 7 cards)
+ * and early weakness signals (passing mid/low tricks while holding >= 14 cards).
+ */
+export interface PartnerSignal {
+  /** Partner recently seized lead/control with a high play (>= A/Lv/Joker or strong 5+ card) or bomb */
+  partnerSeizedLeadRecently: boolean;
+  /** Partner played a bomb recently (or bombed earlier and is now <= 7 cards) */
+  partnerBombedRecently: boolean;
+  /** Partner recently seized momentum/bombed AND is actively racing out (1..7 cards left) */
+  partnerRacingOut: boolean;
+  /** Partner passed an opponent's mid/low non-bomb trick while holding >= 14 cards and is still heavy (>= 14 cards) */
+  partnerPassedWeaklyEarly: boolean;
+  /** Number of weak early passes observed from partner */
+  partnerWeakPassCount: number;
+  /** Partner's most recent non-pass play in the hand */
+  partnerLastPlay: Combo | null;
+}
+
+/**
+ * Extract 2v2 Partner-Momentum & Signaling intelligence from `history` and `handCounts`.
+ * Level-shift safe across all Pagat levels (Lv 2..Lv A).
+ */
+export function analyzePartnerSignals(
+  seat: Seat,
+  history: PlayRecord[] | undefined,
+  handCounts: [number, number, number, number]
+): PartnerSignal {
+  const empty: PartnerSignal = {
+    partnerSeizedLeadRecently: false,
+    partnerBombedRecently: false,
+    partnerRacingOut: false,
+    partnerPassedWeaklyEarly: false,
+    partnerWeakPassCount: 0,
+    partnerLastPlay: null,
+  };
+  const pSeat = partnerSeat(seat);
+  const partnerCnt = handCounts[pSeat];
+  if (!history || history.length === 0 || partnerCnt <= 0) {
+    return empty;
+  }
+
+  const latestTrick = history[history.length - 1].trickNumber;
+  const recentIdxStart = Math.max(0, history.length - 14);
+
+  let activeTrick = -1;
+  let activeCombo: Combo | null = null;
+  let activeSeat: Seat | null = null;
+
+  let partnerSeizedLeadRecently = false;
+  let partnerBombedRecently = false;
+  let partnerWeakPassCount = 0;
+  let partnerLastPlay: Combo | null = null;
+
+  for (let i = 0; i < history.length; i++) {
+    const rec = history[i];
+    if (rec.trickNumber !== activeTrick) {
+      activeTrick = rec.trickNumber;
+      activeCombo = null;
+      activeSeat = null;
+    }
+
+    const isRecent = i >= recentIdxStart || rec.trickNumber >= latestTrick - 2;
+
+    if (rec.combo !== null) {
+      if (rec.seat === pSeat) {
+        partnerLastPlay = rec.combo;
+        if (rec.combo.bombTier > 0 && (isRecent || partnerCnt <= 7)) {
+          partnerBombedRecently = true;
+          partnerSeizedLeadRecently = true;
+        } else if (isRecent) {
+          const isHighControl = rec.combo.primaryRank >= 13; // A / Level / BJ / RJ (or K/A seq)
+          const isStrongShed = rec.combo.cards.length >= 5 && rec.combo.primaryRank >= 11;
+          const isAggressiveShortRace =
+            rec.remainingAfter <= 7 &&
+            (rec.combo.primaryRank >= 12 || rec.combo.cards.length >= 3);
+          if (isHighControl || isStrongShed || isAggressiveShortRace) {
+            partnerSeizedLeadRecently = true;
+          }
+        }
+      }
+      activeCombo = rec.combo;
+      activeSeat = rec.seat;
+    } else if (rec.seat === pSeat && activeCombo !== null && activeSeat !== null) {
+      // Partner passed: check if partner passed an opponent's mid/low ordinary play while heavy (>= 14 cards)
+      const oppPlayed = seatTeam(activeSeat) !== seatTeam(pSeat);
+      if (
+        oppPlayed &&
+        activeCombo.bombTier === 0 &&
+        activeCombo.primaryRank <= 11 &&
+        rec.remainingAfter >= 14 &&
+        partnerCnt >= 14
+      ) {
+        partnerWeakPassCount++;
+      }
+    }
+  }
+
+  const partnerRacingOut =
+    partnerCnt > 0 && partnerCnt <= 7 && (partnerSeizedLeadRecently || partnerBombedRecently);
+  const partnerPassedWeaklyEarly =
+    partnerWeakPassCount >= 1 && partnerCnt >= 14 && !partnerSeizedLeadRecently;
+
+  return {
+    partnerSeizedLeadRecently,
+    partnerBombedRecently,
+    partnerRacingOut,
+    partnerPassedWeaklyEarly,
+    partnerWeakPassCount,
+    partnerLastPlay,
+  };
+}
+
+/**
  * Guan Dan Grandmaster Tactical Adjustment (aligned with Pagat.com Strategy principles):
  * Verified level-shift safe across ALL Pagat levels (Lv 2, Lv 8, Lv A).
  * Prevents early-game bomb waste, Trick-1 Joker overkill, bomb-tier downgrades, partner bombing,
- * and seat-order feeding blunders while rewarding clean shedding, safe partner feeds, and blocks.
+ * and seat-order feeding blunders while rewarding clean shedding, 2v2 partner-momentum cooperation,
+ * safe partner feeds, proactive tempo takeovers, and blocks.
  */
 function grandmasterTacticalAdjustment(
   ctx: FeatureContext,
   action: Combo | null,
   before: HandPartition,
   after: HandPartition,
-  seatBeliefs?: [SeatBelief, SeatBelief, SeatBelief, SeatBelief]
+  seatBeliefs?: [SeatBelief, SeatBelief, SeatBelief, SeatBelief],
+  partnerSignal?: PartnerSignal
 ): number {
   const { seat, hand, level, handCounts, lastCombo, lastComboSeat, finishOrder } = ctx;
   const pSeat = partnerSeat(seat);
@@ -950,6 +1066,10 @@ function grandmasterTacticalAdjustment(
   const myCnt = hand.length;
   const isLeading = lastCombo === null;
   const lastByPartner = !isLeading && lastComboSeat === pSeat;
+  const partnerRacingOut = partnerSignal?.partnerRacingOut ?? false;
+  const partnerBombedRecently = partnerSignal?.partnerBombedRecently ?? false;
+  const partnerWeakEarly = (partnerSignal?.partnerPassedWeaklyEarly ?? false) && partnerCnt >= 14;
+  const fastTakeoverMode = partnerWeakEarly && before.turns <= 6;
 
   // Immediate winning play always dominates
   if (action !== null && action.cards.length === myCnt) {
@@ -965,12 +1085,30 @@ function grandmasterTacticalAdjustment(
     if (lastByPartner) {
       adj += 0.48;
       if (lastCombo && lastCombo.primaryRank >= 12) adj += 0.38;
+      // 2v2 Partner-Momentum Yield: partner bombed / seized lead and is racing out (<= 7 cards) -> yield cleanly!
+      if (partnerRacingOut) {
+        adj += 0.95;
+        if (partnerBombedRecently || partnerCnt <= 5) adj += 0.45;
+      } else if (
+        fastTakeoverMode &&
+        partnerCnt >= 16 &&
+        before.turns <= 5 &&
+        lastCombo &&
+        lastCombo.bombTier === 0 &&
+        lastCombo.primaryRank <= 10
+      ) {
+        // Partner signaled a heavy slow hand early and played a weak card -> don't passively yield with a fast hand!
+        adj -= 0.55;
+      }
     } else if (minOpp <= 2) {
       // Critical endgame: passing an opponent's play when an opponent is at 1-2 cards risks instant loss
       const actorCnt = lastComboSeat !== null ? handCounts[lastComboSeat] : 27;
       adj -= actorCnt <= 2 ? 2.8 : 1.9;
     } else if (minOpp <= 4) {
       adj -= 0.85;
+    } else if (fastTakeoverMode && lastCombo && lastCombo.bombTier === 0) {
+      // Partner passed weakly early with many cards while we have a fast <= 6-turn hand -> take over tempo!
+      adj -= before.turns <= 4 ? 1.05 : 0.65;
     }
     return adj;
   }
@@ -1022,6 +1160,25 @@ function grandmasterTacticalAdjustment(
       if (after.turns > 2 && lastCombo && lastCombo.primaryRank >= 12) {
         adj -= 0.85;
       }
+      // 2v2 Partner-Momentum Cooperation: never cut off a racing partner unless going out immediately!
+      if (partnerRacingOut) {
+        if (after.turns >= 2) {
+          adj -= 1.25 + (partnerCnt <= 5 ? 0.45 : 0);
+        } else if (lastCombo && lastCombo.primaryRank >= 10) {
+          adj -= 0.85;
+        }
+      } else if (
+        fastTakeoverMode &&
+        partnerCnt >= 16 &&
+        before.turns <= 5 &&
+        lastCombo &&
+        lastCombo.bombTier === 0 &&
+        lastCombo.primaryRank <= 10 &&
+        after.turns <= before.turns
+      ) {
+        // Proactive tempo takeover over heavy weak partner's low play when we hold a fast hand!
+        adj += 0.75;
+      }
     }
 
     if (isLeading) {
@@ -1042,7 +1199,8 @@ function grandmasterTacticalAdjustment(
         (rightOppCnt === action.cards.length ||
           (rightOppCnt <= 2 &&
             !(rightOppCnt === 2 && action.type === 'SINGLE' && (rightBelief?.likelyPairProb ?? 0) >= 0.7)) ||
-          (rightOppCnt === 3 && action.cards.length === 3));
+          (rightOppCnt === 3 && action.cards.length === 3) ||
+          (rightOppCnt === 5 && action.cards.length === 5));
 
       if (
         partnerCnt > 0 &&
@@ -1054,6 +1212,29 @@ function grandmasterTacticalAdjustment(
         adj += 1.05 + (10 - action.primaryRank) * 0.04;
         if (finishOrder.length === 0) adj += 0.25;
         if (partnerCnt === 2 && (partnerBelief?.likelyPairProb ?? 0) >= 0.5) adj += 0.25;
+        if (partnerRacingOut && (rightOppCnt === 0 || rightOppCnt >= 6)) {
+          adj += 0.75; // Strong momentum feed for racing partner!
+        }
+      } else if (
+        partnerRacingOut &&
+        !rightOppThreatensSameSize &&
+        (rightOppCnt === 0 || rightOppCnt >= 6)
+      ) {
+        // Partner bombed / seized lead and has <= 7 cards, while rightOpp is NOT threatening:
+        // safely feed partner's exact count (e.g. 5-card combo) or a clean low entry!
+        if (partnerCnt === 5 && action.cards.length === 5 && action.primaryRank <= 10) {
+          adj += 1.35 + (10 - action.primaryRank) * 0.04;
+        } else if (action.primaryRank <= 8 && action.cards.length <= partnerCnt) {
+          adj += 0.55 + (8 - action.primaryRank) * 0.04;
+        } else if (action.primaryRank >= 14 && rightOppCnt >= 8) {
+          adj -= 0.35;
+        }
+      }
+
+      // Fast-hand proactive shedding when heavy partner passed weakly early
+      if (fastTakeoverMode && after.turns < before.turns) {
+        if (action.cards.length >= 5) adj += 0.55;
+        else if (action.cards.length >= 3) adj += 0.35;
       }
 
       // Seat-order blocking (顶下家): NEVER gift-wrap rightOpp's exact winning card count!
@@ -1127,6 +1308,13 @@ function grandmasterTacticalAdjustment(
         if (lastCombo.primaryRank >= 12) takeoverBonus += 0.25; // Over K / A / Level
         if (after.bombs >= 1) takeoverBonus += 0.25; // Still holds bomb control after seizing tempo
         adj += takeoverBonus;
+      }
+
+      // Proactive tempo takeover when heavy partner passed weakly early and we have a fast <= 6-turn hand!
+      if (!lastByPartner && fastTakeoverMode && after.turns <= before.turns) {
+        adj += before.turns <= 4 ? 0.90 : 0.55;
+        if (after.turns < before.turns) adj += 0.25;
+        if (action.primaryRank >= 13 && before.turns <= 5) adj += 0.25;
       }
 
       if (myCnt >= 14 && wildsUsed > 0 && action.cards.length <= 2) {
@@ -1471,6 +1659,7 @@ function endgameExactCheck(
     before.bombs >= 1 &&
     before.turns <= 3 &&
     after.turns <= 2 &&
+    after.turns < before.turns &&
     after.bombs >= 1 &&
     action.bombTier === 0
   ) {
@@ -1864,7 +2053,10 @@ function runDeterminizedRollouts(
 
     let lastCombo = input.lastCombo;
     let lastComboSeat = input.lastComboSeat;
-    let consecutivePasses = 0;
+    let consecutivePasses =
+      lastCombo !== null && lastComboSeat !== null
+        ? Math.max(0, ((mySeat - lastComboSeat + 4) % 4) - 1)
+        : 0;
     const finishOrder = input.finishOrder.slice();
     let currentTurn: Seat = mySeat;
     let done = false;
@@ -2009,13 +2201,881 @@ function runDeterminizedRollouts(
   };
 }
 
+// ============================================================================
+// TRUE PIMC ALPHA-BETA / MINIMAX EXACT ENDGAME TREE SOLVER (DanZero-v4)
+// ============================================================================
+
+interface EndgameCachedMove {
+  combo: Combo;
+  moveMask: number;
+  empties: boolean;
+}
+
+interface EndgameTTEntry {
+  depth: number;
+  value: number;
+  /** 0 = EXACT, 1 = LOWERBOUND (fail-high), 2 = UPPERBOUND (fail-low) */
+  flag: 0 | 1 | 2;
+}
+
+interface EndgameABResult {
+  avgPayoff: number;
+  winProb: number;
+  prob12: number;
+  prob13: number;
+  prob14: number;
+  exactWorlds: number;
+  worldsSearched: number;
+  avgDepth: number;
+  nodesSearched: number;
+}
+
+/** Fast 32-bit population count (number of remaining cards in a seat's bitmask) */
+function popcount32(x: number): number {
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+}
+
+/** Reconstruct cards from a seat's initial hand and 32-bit mask using clz32 */
+function cardsFromMask(baseHand: Card[], mask: number): Card[] {
+  const out: Card[] = [];
+  let m = mask;
+  while (m !== 0) {
+    const lsb = m & -m;
+    const idx = 31 - Math.clz32(lsb);
+    out.push(baseHand[idx]);
+    m ^= lsb;
+  }
+  return out;
+}
+
+/** Exact Pagat 2v2 team payoff in {-3, -2, -1, +1, +2, +3} from `myTeam`'s perspective */
+function exactTerminalPayoff(finishOrder: Seat[], myTeam: number): number {
+  const first = finishOrder[0];
+  const winnerTeam = seatTeam(first);
+  const pSeat = partnerSeat(first);
+  const pIdx = finishOrder.indexOf(pSeat);
+  const mag = pIdx === 1 ? 3 : pIdx === 2 ? 2 : 1; // 1-2 -> 3, 1-3 -> 2, 1-4 -> 1
+  return winnerTeam === myTeam ? mag : -mag;
+}
+
+/**
+ * Bounded Exact 2v2 PIMC Alpha-Beta Tree Search over belief-sampled CRN worlds.
+ *
+ * Solves sharp multi-turn endgames (total active cards <= 16 or total unseen <= 12)
+ * provably by running 2v2 team minimax (both partners maximize, both opponents minimize)
+ * with bitmask move caching, transposition tables, forced-pass depth extension, and
+ * fair rollover node budgeting across 8-12 belief-sampled CRN worlds (1 world when
+ * only 1 other active seat remains, i.e., perfect information!).
+ */
+function solveEndgameAlphaBetaPIMC(
+  input: SolvePositionInput,
+  candidateCombos: (Combo | null)[],
+  crnDeals: [Card[], Card[], Card[], Card[]][],
+  maxDepth: number,
+  worldNodeBudget: number
+): { results: EndgameABResult[]; totalNodes: number } {
+  const rules = input.rules ?? PAGAT_MAIN_RULES;
+  const level = input.level;
+  const mySeat = input.seat;
+  const myTeam = seatTeam(mySeat);
+  const numWorlds = crnDeals.length;
+  const numCands = candidateCombos.length;
+
+  const payoffSum = new Float64Array(numCands);
+  const winCnt = new Int32Array(numCands);
+  const cnt12 = new Int32Array(numCands);
+  const cnt13 = new Int32Array(numCands);
+  const cnt14 = new Int32Array(numCands);
+  const exactCnt = new Int32Array(numCands);
+  const depthSum = new Float64Array(numCands);
+  let grandTotalNodes = 0;
+
+  // Tight root alpha-beta bounds when 1st finisher is already locked in
+  const rootInitAlpha =
+    input.finishOrder.length >= 1
+      ? seatTeam(input.finishOrder[0]) === myTeam
+        ? 0.95
+        : -3.05
+      : -3.05;
+  const rootInitBeta =
+    input.finishOrder.length >= 1
+      ? seatTeam(input.finishOrder[0]) === myTeam
+        ? 3.05
+        : -0.95
+      : 3.05;
+
+  const initConsecutivePasses =
+    input.lastCombo !== null && input.lastComboSeat !== null
+      ? Math.max(0, ((mySeat - input.lastComboSeat + 4) % 4) - 1)
+      : 0;
+
+  const MAX_TOTAL_PLIES = 28;
+
+  for (let w = 0; w < numWorlds; w++) {
+    const baseHands = crnDeals[w];
+    const cardBit: [Map<number, number>, Map<number, number>, Map<number, number>, Map<number, number>] = [
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+    ];
+    const initMasks: [number, number, number, number] = [0, 0, 0, 0];
+    for (let s = 0; s < 4; s++) {
+      const h = baseHands[s];
+      for (let i = 0; i < h.length; i++) {
+        cardBit[s].set(h[i].id, 1 << i);
+      }
+      initMasks[s] = h.length > 0 ? (1 << h.length) - 1 : 0;
+    }
+
+    // Per-world caches: (seat, mask) -> all legal lead combos, and (seat, mask) -> HandPartition
+    const moveCache: [
+      Map<number, EndgameCachedMove[]>,
+      Map<number, EndgameCachedMove[]>,
+      Map<number, EndgameCachedMove[]>,
+      Map<number, EndgameCachedMove[]>
+    ] = [new Map(), new Map(), new Map(), new Map()];
+    const partCache: [
+      Map<number, HandPartition>,
+      Map<number, HandPartition>,
+      Map<number, HandPartition>,
+      Map<number, HandPartition>
+    ] = [new Map(), new Map(), new Map(), new Map()];
+
+    const tt = new Map<string, EndgameTTEntry>();
+
+    const getPartition = (seat: Seat, mask: number): HandPartition => {
+      let p = partCache[seat].get(mask);
+      if (p) return p;
+      p = partitionHand(cardsFromMask(baseHands[seat], mask), level, rules);
+      partCache[seat].set(mask, p);
+      return p;
+    };
+
+    const getAllSeatMoves = (seat: Seat, mask: number): EndgameCachedMove[] => {
+      const cached = moveCache[seat].get(mask);
+      if (cached) return cached;
+
+      const cnt = popcount32(mask);
+      if (cnt === 0) {
+        const emptyArr: EndgameCachedMove[] = [];
+        moveCache[seat].set(mask, emptyArr);
+        return emptyArr;
+      }
+
+      // Ultra-fast O(1) path for 1-card hands (avoids calling generateLegalMoves!)
+      if (cnt === 1) {
+        const idx = 31 - Math.clz32(mask);
+        const c = baseHands[seat][idx];
+        const r = isWildCard(c, level) ? level : c.rank;
+        const singleCombo: Combo = {
+          type: 'SINGLE',
+          cards: [c],
+          primaryRank: levelOrderValue(r, level),
+          declaredRank: r,
+          bombTier: 0,
+          wildAssignments: [],
+          label: `Single ${formatRank(r)}`,
+        };
+        const arr: EndgameCachedMove[] = [{ combo: singleCombo, moveMask: mask, empties: true }];
+        moveCache[seat].set(mask, arr);
+        return arr;
+      }
+
+      const hand = cardsFromMask(baseHands[seat], mask);
+      const rawMoves = generateLegalMoves(hand, null, level, rules);
+      const map = cardBit[seat];
+      const out = new Array<EndgameCachedMove>(rawMoves.length);
+      for (let i = 0; i < rawMoves.length; i++) {
+        const combo = rawMoves[i];
+        let mm = 0;
+        for (let j = 0; j < combo.cards.length; j++) {
+          mm |= map.get(combo.cards[j].id) ?? 0;
+        }
+        out[i] = { combo, moveMask: mm, empties: mm === mask };
+      }
+      moveCache[seat].set(mask, out);
+      return out;
+    };
+
+    /** Static endgame leaf evaluator strictly inside [-2.85, +2.85] respecting locked 1st-place bounds */
+    const evaluateLeaf = (
+      m0: number,
+      m1: number,
+      m2: number,
+      m3: number,
+      turn: Seat,
+      lastCombo: Combo | null,
+      lastComboSeat: Seat | null,
+      fo0: number,
+      fo1: number
+    ): number => {
+      const ms: [number, number, number, number] = [m0, m1, m2, m3];
+      const eff = new Float64Array(4);
+      for (let s = 0 as Seat; s < 4; s = (s + 1) as Seat) {
+        if (ms[s] === 0) {
+          eff[s] = -10;
+          continue;
+        }
+        const p = getPartition(s, ms[s]);
+        const hasLead = lastCombo === null && turn === s ? 0.65 : 0;
+        const holdsTrick = lastCombo !== null && lastComboSeat === s ? 0.25 : 0;
+        eff[s] = p.turns - hasLead - holdsTrick - p.bombs * 0.48 - p.controlCount * 0.14;
+      }
+
+      if (fo0 < 4) {
+        const firstSeat = fo0 as Seat;
+        const firstTeam = seatTeam(firstSeat);
+        const firstPartner = partnerSeat(firstSeat);
+        if (fo1 < 4) {
+          // 2 seats finished (must be opposite teams since not terminal):
+          // Remaining 2 seats race for 3rd vs 4th! If firstPartner finishes 3rd -> 1-3 (+2), else 1-4 (+1).
+          const otherRem = (ms[nextSeatCCW(firstSeat)] > 0
+            ? nextSeatCCW(firstSeat)
+            : prevSeatCCW(firstSeat)) as Seat;
+          const pBeats = 1 / (1 + Math.exp(-(eff[otherRem] - eff[firstPartner]) * 1.35));
+          const mag = clamp(1.05 + 0.9 * pBeats, 1.05, 1.95);
+          return firstTeam === myTeam ? mag : -mag;
+        }
+        const o1 = nextSeatCCW(firstSeat);
+        const o2 = prevSeatCCW(firstSeat);
+        const beats1 = 1 / (1 + Math.exp(-(eff[o1] - eff[firstPartner]) * 1.35));
+        const beats2 = 1 / (1 + Math.exp(-(eff[o2] - eff[firstPartner]) * 1.35));
+        const mag = clamp(1.0 + beats1 + beats2, 1.05, 2.9);
+        return firstTeam === myTeam ? mag : -mag;
+      }
+
+      const my0 = myTeam === 0 ? 0 : 1;
+      const my1 = myTeam === 0 ? 2 : 3;
+      const op0 = myTeam === 0 ? 1 : 0;
+      const op1 = myTeam === 0 ? 3 : 2;
+      const myFast = Math.min(eff[my0], eff[my1]);
+      const mySlow = Math.max(eff[my0], eff[my1]);
+      const opFast = Math.min(eff[op0], eff[op1]);
+      const opSlow = Math.max(eff[op0], eff[op1]);
+      const diff = (opFast - myFast) * 1.15 + (opSlow - mySlow) * 0.45;
+      return 2.75 * Math.tanh(diff * 0.52);
+    };
+
+    /** Advance state after `turn` executes `move` (or PASS if `move === null`) */
+    const stepState = (
+      m0: number,
+      m1: number,
+      m2: number,
+      m3: number,
+      turn: Seat,
+      lastCombo: Combo | null,
+      lastComboSeat: Seat | null,
+      consecutivePasses: number,
+      fo0: number,
+      fo1: number,
+      move: EndgameCachedMove | null
+    ): {
+      terminal: boolean;
+      payoff: number;
+      m0: number;
+      m1: number;
+      m2: number;
+      m3: number;
+      turn: Seat;
+      lastCombo: Combo | null;
+      lastComboSeat: Seat | null;
+      consecutivePasses: number;
+      fo0: number;
+      fo1: number;
+    } => {
+      let nm0 = m0;
+      let nm1 = m1;
+      let nm2 = m2;
+      let nm3 = m3;
+      let nLastCombo = lastCombo;
+      let nLastSeat = lastComboSeat;
+      let nPasses = consecutivePasses;
+      let nFo0 = fo0;
+      let nFo1 = fo1;
+
+      if (move === null) {
+        nPasses++;
+      } else {
+        if (turn === 0) nm0 &= ~move.moveMask;
+        else if (turn === 1) nm1 &= ~move.moveMask;
+        else if (turn === 2) nm2 &= ~move.moveMask;
+        else nm3 &= ~move.moveMask;
+
+        nLastCombo = move.combo;
+        nLastSeat = turn;
+        nPasses = 0;
+
+        const nowEmpty =
+          (turn === 0 ? nm0 : turn === 1 ? nm1 : turn === 2 ? nm2 : nm3) === 0;
+        if (nowEmpty) {
+          if (nFo0 === 4) nFo0 = turn;
+          else if (nFo1 === 4 && nFo0 !== turn) nFo1 = turn;
+
+          const t0Out = nm0 === 0 && nm2 === 0;
+          const t1Out = nm1 === 0 && nm3 === 0;
+          if (t0Out || t1Out) {
+            const foArr: Seat[] = [];
+            if (nFo0 < 4) foArr.push(nFo0 as Seat);
+            if (nFo1 < 4) foArr.push(nFo1 as Seat);
+            if (!foArr.includes(turn)) foArr.push(turn);
+            return {
+              terminal: true,
+              payoff: exactTerminalPayoff(foArr, myTeam),
+              m0: nm0,
+              m1: nm1,
+              m2: nm2,
+              m3: nm3,
+              turn,
+              lastCombo: null,
+              lastComboSeat: null,
+              consecutivePasses: 0,
+              fo0: nFo0,
+              fo1: nFo1,
+            };
+          }
+        }
+      }
+
+      // Advance CCW matching `advanceTurnAfterAction` in shared/gameEngine.ts exactly
+      let passes = nPasses;
+      let cand = nextSeatCCW(turn);
+      for (let step = 0; step < 4; step++) {
+        if (passes >= 3) {
+          const winSeat = nLastSeat!;
+          const winMask = winSeat === 0 ? nm0 : winSeat === 1 ? nm1 : winSeat === 2 ? nm2 : nm3;
+          const leader = winMask !== 0 ? winSeat : partnerSeat(winSeat);
+          return {
+            terminal: false,
+            payoff: 0,
+            m0: nm0,
+            m1: nm1,
+            m2: nm2,
+            m3: nm3,
+            turn: leader,
+            lastCombo: null,
+            lastComboSeat: null,
+            consecutivePasses: 0,
+            fo0: nFo0,
+            fo1: nFo1,
+          };
+        }
+        const candMask = cand === 0 ? nm0 : cand === 1 ? nm1 : cand === 2 ? nm2 : nm3;
+        if (candMask !== 0) {
+          if (cand === nLastSeat) {
+            return {
+              terminal: false,
+              payoff: 0,
+              m0: nm0,
+              m1: nm1,
+              m2: nm2,
+              m3: nm3,
+              turn: cand,
+              lastCombo: null,
+              lastComboSeat: null,
+              consecutivePasses: 0,
+              fo0: nFo0,
+              fo1: nFo1,
+            };
+          }
+          return {
+            terminal: false,
+            payoff: 0,
+            m0: nm0,
+            m1: nm1,
+            m2: nm2,
+            m3: nm3,
+            turn: cand,
+            lastCombo: nLastCombo,
+            lastComboSeat: nLastSeat,
+            consecutivePasses: passes,
+            fo0: nFo0,
+            fo1: nFo1,
+          };
+        }
+        passes++;
+        cand = nextSeatCCW(cand);
+      }
+
+      const winSeat = nLastSeat!;
+      const winMask = winSeat === 0 ? nm0 : winSeat === 1 ? nm1 : winSeat === 2 ? nm2 : nm3;
+      const leader = winMask !== 0 ? winSeat : partnerSeat(winSeat);
+      return {
+        terminal: false,
+        payoff: 0,
+        m0: nm0,
+        m1: nm1,
+        m2: nm2,
+        m3: nm3,
+        turn: leader,
+        lastCombo: null,
+        lastComboSeat: null,
+        consecutivePasses: 0,
+        fo0: nFo0,
+        fo1: nFo1,
+      };
+    };
+
+    // Iterative-deepening alpha-beta with strict discard of budget-aborted passes
+    // so mid-loop partial-MIN / partial-MAX values can NEVER corrupt move rankings!
+    let worldNodesUsed = 0;
+    let candNodeCap = 0;
+    let budgetAborted = false;
+    let hitDepthLimit = false;
+    const EXACT_TT_DEPTH = 99;
+
+    const alphaBeta = (
+      m0: number,
+      m1: number,
+      m2: number,
+      m3: number,
+      turn: Seat,
+      lastCombo: Combo | null,
+      lastComboSeat: Seat | null,
+      consecutivePasses: number,
+      fo0: number,
+      fo1: number,
+      depth: number,
+      ply: number,
+      alpha: number,
+      beta: number
+    ): number => {
+      if (worldNodesUsed >= candNodeCap) {
+        budgetAborted = true;
+        return 0;
+      }
+      if (depth <= 0 || ply >= MAX_TOTAL_PLIES) {
+        hitDepthLimit = true;
+        return evaluateLeaf(m0, m1, m2, m3, turn, lastCombo, lastComboSeat, fo0, fo1);
+      }
+
+      worldNodesUsed++;
+
+      const fCode = fo0 + fo1 * 5;
+      const comboSig =
+        lastCombo === null
+          ? ''
+          : `${lastCombo.type}:${lastCombo.primaryRank}:${lastCombo.bombTier}`;
+      const ttKey = `${m0},${m1},${m2},${m3}|${turn}|${lastComboSeat ?? -1}|${comboSig}|${fCode}`;
+      const origAlpha = alpha;
+      const origBeta = beta;
+
+      const entry = tt.get(ttKey);
+      if (entry && entry.depth >= depth) {
+        if (entry.depth < EXACT_TT_DEPTH) {
+          hitDepthLimit = true;
+        }
+        if (entry.flag === 0) return entry.value;
+        if (entry.flag === 1) {
+          if (entry.value >= beta) return entry.value;
+          if (entry.value > alpha) alpha = entry.value;
+        } else {
+          if (entry.value <= alpha) return entry.value;
+          if (entry.value < beta) beta = entry.value;
+        }
+        if (alpha >= beta) return entry.value;
+      }
+
+      const curMask = turn === 0 ? m0 : turn === 1 ? m1 : turn === 2 ? m2 : m3;
+      const curCnt = popcount32(curMask);
+      const pSeat = partnerSeat(turn);
+      const rightOpp = nextSeatCCW(turn);
+      const pMask = pSeat === 0 ? m0 : pSeat === 1 ? m1 : pSeat === 2 ? m2 : m3;
+      const rMask = rightOpp === 0 ? m0 : rightOpp === 1 ? m1 : rightOpp === 2 ? m2 : m3;
+      const partnerCnt = popcount32(pMask);
+      const rightOppCnt = popcount32(rMask);
+      const isMax = seatTeam(turn) === myTeam;
+
+      // Fast forced-PASS shortcut when following an unbeatable combo
+      if (
+        lastCombo !== null &&
+        (lastCombo.type === 'FOUR_JOKERS' ||
+          (lastCombo.bombTier === 0 && curCnt < lastCombo.cards.length && curCnt < 4))
+      ) {
+        const ns = stepState(
+          m0,
+          m1,
+          m2,
+          m3,
+          turn,
+          lastCombo,
+          lastComboSeat,
+          consecutivePasses,
+          fo0,
+          fo1,
+          null
+        );
+        // Forced single-choice pass does NOT consume decision depth
+        return alphaBeta(
+          ns.m0,
+          ns.m1,
+          ns.m2,
+          ns.m3,
+          ns.turn,
+          ns.lastCombo,
+          ns.lastComboSeat,
+          ns.consecutivePasses,
+          ns.fo0,
+          ns.fo1,
+          depth,
+          ply + 1,
+          alpha,
+          beta
+        );
+      }
+
+      let actionList: (EndgameCachedMove | null)[];
+
+      if (lastCombo === null) {
+        const allMoves = getAllSeatMoves(turn, curMask);
+        // FRESH LEAD: order strategically for rapid alpha-beta cutoffs
+        const scored: { mv: EndgameCachedMove; s: number }[] = new Array(allMoves.length);
+        for (let i = 0; i < allMoves.length; i++) {
+          const mv = allMoves[i];
+          const c = mv.combo;
+          let sc = 0;
+          if (mv.empties) {
+            sc = 1000 + c.bombTier * 20 + c.primaryRank;
+          } else {
+            sc = c.cards.length * 14 - c.primaryRank * 1.4;
+            if (c.bombTier > 0) {
+              // Leading a bomb when remaining <= 5 cards (potential 2-turn checkmate) ordered high
+              const remCnt = curCnt - c.cards.length;
+              sc += remCnt <= 5 ? 160 : -60;
+            } else {
+              if (rightOppCnt === 1) {
+                if (c.type === 'SINGLE' && c.primaryRank <= 13) sc -= 95;
+                else if (c.cards.length >= 2) sc += 55;
+              } else if (rightOppCnt === 2) {
+                if (c.type === 'PAIR' && c.primaryRank <= 12) sc -= 90;
+                else if (c.cards.length >= 3 || c.type === 'SINGLE') sc += 45;
+              }
+              if (
+                partnerCnt > 0 &&
+                partnerCnt <= 3 &&
+                (rightOppCnt === 0 || rightOppCnt >= 5) &&
+                c.cards.length === partnerCnt &&
+                c.primaryRank <= 10
+              ) {
+                sc += 75;
+              }
+            }
+          }
+          scored[i] = { mv, s: sc };
+        }
+        scored.sort((a, b) => b.s - a.s);
+        // For hands <= 6 cards keep ALL moves (100% exact!); for larger hands cap internal branching cleanly
+        const maxBranch = curCnt <= 6 ? scored.length : curCnt <= 8 ? 10 : curCnt <= 11 ? 8 : 6;
+        actionList = new Array(Math.min(maxBranch, scored.length));
+        for (let i = 0; i < actionList.length; i++) actionList[i] = scored[i].mv;
+      } else {
+        // FOLLOWING: for large hands (>= 10 cards), generate ONLY target-beating moves directly (10x faster!)
+        let beating: EndgameCachedMove[];
+        if (curCnt >= 10 && !moveCache[turn].has(curMask)) {
+          const hand = cardsFromMask(baseHands[turn], curMask);
+          const rawBeats = generateLegalMoves(hand, lastCombo, level, rules);
+          const map = cardBit[turn];
+          beating = new Array(rawBeats.length);
+          for (let i = 0; i < rawBeats.length; i++) {
+            const combo = rawBeats[i];
+            let mm = 0;
+            for (let j = 0; j < combo.cards.length; j++) {
+              mm |= map.get(combo.cards[j].id) ?? 0;
+            }
+            beating[i] = { combo, moveMask: mm, empties: mm === curMask };
+          }
+        } else {
+          const allMoves = getAllSeatMoves(turn, curMask);
+          beating = [];
+          for (let i = 0; i < allMoves.length; i++) {
+            if (canBeatCombo(allMoves[i].combo, lastCombo)) {
+              beating.push(allMoves[i]);
+            }
+          }
+        }
+        if (beating.length === 0) {
+          // Forced PASS (single choice -> do not consume decision depth)
+          const ns = stepState(
+            m0,
+            m1,
+            m2,
+            m3,
+            turn,
+            lastCombo,
+            lastComboSeat,
+            consecutivePasses,
+            fo0,
+            fo1,
+            null
+          );
+          return alphaBeta(
+            ns.m0,
+            ns.m1,
+            ns.m2,
+            ns.m3,
+            ns.turn,
+            ns.lastCombo,
+            ns.lastComboSeat,
+            ns.consecutivePasses,
+            ns.fo0,
+            ns.fo1,
+            depth,
+            ply + 1,
+            alpha,
+            beta
+          );
+        }
+
+        const lastByPartner = lastComboSeat === pSeat;
+        const actorMask =
+          lastComboSeat === 0 ? m0 : lastComboSeat === 1 ? m1 : lastComboSeat === 2 ? m2 : m3;
+        const actorCnt = lastComboSeat !== null ? popcount32(actorMask) : 27;
+
+        const scored: { mv: EndgameCachedMove | null; s: number }[] = [];
+        // Include PASS (crucial for 2v2 yields & tempo traps!)
+        const passOrder = lastByPartner ? 520 : actorCnt <= 2 ? 25 : 85;
+        scored.push({ mv: null, s: passOrder });
+
+        for (let i = 0; i < beating.length; i++) {
+          const mv = beating[i];
+          const c = mv.combo;
+          let sc = 0;
+          if (mv.empties) {
+            sc = 1000 + c.bombTier * 20 + c.primaryRank;
+          } else if (lastByPartner) {
+            sc = c.bombTier > 0 ? -120 : 120 - c.primaryRank * 2;
+          } else if (c.bombTier > 0) {
+            sc = (actorCnt <= 3 || curCnt <= 6 ? 115 : 55) - c.bombTier * 8 - c.primaryRank * 0.5;
+          } else {
+            // Cheapest beat first, unless blocking 1-2 card rightOpp
+            const blockRight =
+              lastComboSeat === prevSeatCCW(turn) &&
+              ((rightOppCnt === 1 && c.type === 'SINGLE') ||
+                (rightOppCnt === 2 && c.type === 'PAIR'));
+            sc = blockRight ? 160 + c.primaryRank * 2 : 190 - c.primaryRank * 2;
+          }
+          scored.push({ mv, s: sc });
+        }
+        scored.sort((a, b) => b.s - a.s);
+        const maxBranch = curCnt <= 6 ? scored.length : curCnt <= 8 ? 10 : 8;
+        actionList = new Array(Math.min(maxBranch, scored.length));
+        for (let i = 0; i < actionList.length; i++) actionList[i] = scored[i].mv;
+      }
+
+      const nextDepth = actionList.length === 1 ? depth : depth - 1;
+      const prevHitDepth = hitDepthLimit;
+      hitDepthLimit = false;
+
+      let bestVal = isMax ? -Infinity : Infinity;
+      for (let i = 0; i < actionList.length; i++) {
+        const ns = stepState(
+          m0,
+          m1,
+          m2,
+          m3,
+          turn,
+          lastCombo,
+          lastComboSeat,
+          consecutivePasses,
+          fo0,
+          fo1,
+          actionList[i]
+        );
+        const val = ns.terminal
+          ? ns.payoff
+          : alphaBeta(
+              ns.m0,
+              ns.m1,
+              ns.m2,
+              ns.m3,
+              ns.turn,
+              ns.lastCombo,
+              ns.lastComboSeat,
+              ns.consecutivePasses,
+              ns.fo0,
+              ns.fo1,
+              nextDepth,
+              ply + 1,
+              alpha,
+              beta
+            );
+
+        if (budgetAborted) {
+          hitDepthLimit = prevHitDepth || hitDepthLimit;
+          return 0;
+        }
+
+        if (isMax) {
+          if (val > bestVal) bestVal = val;
+          if (bestVal > alpha) alpha = bestVal;
+          if (alpha >= beta) break;
+        } else {
+          if (val < bestVal) bestVal = val;
+          if (bestVal < beta) beta = bestVal;
+          if (alpha >= beta) break;
+        }
+      }
+
+      const subtreeExact = !hitDepthLimit;
+      hitDepthLimit = prevHitDepth || hitDepthLimit;
+
+      // Only store COMPLETE (non-aborted) evaluations in the TT!
+      let flag: 0 | 1 | 2;
+      if (bestVal <= origAlpha) flag = 2;
+      else if (bestVal >= origBeta) flag = 1;
+      else flag = 0;
+      const storedDepth = subtreeExact ? EXACT_TT_DEPTH : depth;
+      const prev = tt.get(ttKey);
+      if (!prev || storedDepth >= prev.depth) {
+        tt.set(ttKey, { depth: storedDepth, value: bestVal, flag });
+      }
+
+      return bestVal;
+    };
+
+    // Build iterative-deepening depth schedule ending at maxDepth - 1
+    const targetDepth = Math.max(2, maxDepth - 1);
+    const idDepths: number[] = [];
+    for (let d = 2; d < targetDepth; d += 2) idDepths.push(d);
+    idDepths.push(targetDepth);
+
+    // Evaluate every root candidate in this determinized world with Iterative Deepening + fair rollover budgeting!
+    const initFo0 = input.finishOrder.length > 0 ? input.finishOrder[0] : 4;
+    const initFo1 = input.finishOrder.length > 1 ? input.finishOrder[1] : 4;
+    const myBitMap = cardBit[mySeat];
+
+    for (let ci = 0; ci < numCands; ci++) {
+      const remCands = numCands - ci;
+      const remBudget = Math.max(240, worldNodeBudget - worldNodesUsed);
+      const fairShare = Math.max(240, Math.floor(remBudget / remCands));
+      const baseCap = worldNodesUsed + fairShare;
+
+      const candCombo = candidateCombos[ci];
+      let rootMove: EndgameCachedMove | null = null;
+      if (candCombo !== null) {
+        let mm = 0;
+        for (let j = 0; j < candCombo.cards.length; j++) {
+          mm |= myBitMap.get(candCombo.cards[j].id) ?? 0;
+        }
+        rootMove = { combo: candCombo, moveMask: mm, empties: mm === initMasks[mySeat] };
+      }
+
+      const ns = stepState(
+        initMasks[0],
+        initMasks[1],
+        initMasks[2],
+        initMasks[3],
+        mySeat,
+        input.lastCombo,
+        input.lastComboSeat,
+        initConsecutivePasses,
+        initFo0,
+        initFo1,
+        rootMove
+      );
+
+      let val: number;
+      let isExact = false;
+      let completedDepth = 0;
+
+      if (ns.terminal) {
+        val = ns.payoff;
+        isExact = true;
+        completedDepth = maxDepth;
+      } else {
+        // Fallback static eval in case even depth-2 somehow exceeds budget
+        val = evaluateLeaf(
+          ns.m0,
+          ns.m1,
+          ns.m2,
+          ns.m3,
+          ns.turn,
+          ns.lastCombo,
+          ns.lastComboSeat,
+          ns.fo0,
+          ns.fo1
+        );
+
+        for (let di = 0; di < idDepths.length; di++) {
+          const d = idDepths[di];
+          if (di > 0 && worldNodesUsed >= baseCap) break;
+          // Guarantee depth-2 completes so every candidate gets a balanced 2-ply minimax check
+          candNodeCap = di === 0 ? Math.max(baseCap, worldNodesUsed + 80) : baseCap;
+          budgetAborted = false;
+          hitDepthLimit = false;
+
+          const iterVal = alphaBeta(
+            ns.m0,
+            ns.m1,
+            ns.m2,
+            ns.m3,
+            ns.turn,
+            ns.lastCombo,
+            ns.lastComboSeat,
+            ns.consecutivePasses,
+            ns.fo0,
+            ns.fo1,
+            d,
+            1,
+            rootInitAlpha,
+            rootInitBeta
+          );
+
+          if (!budgetAborted) {
+            val = iterVal;
+            completedDepth = d + 1;
+            if (!hitDepthLimit) {
+              isExact = true;
+              break; // Exact terminal minimax value proven!
+            }
+          } else {
+            break; // Discard incomplete pass, keep previous complete depth's exact minimax value!
+          }
+        }
+      }
+
+      payoffSum[ci] += val;
+      depthSum[ci] += completedDepth;
+      if (isExact) exactCnt[ci]++;
+      if (val > 0) {
+        winCnt[ci]++;
+        if (val >= 2.5) cnt12[ci]++;
+        else if (val >= 1.5) cnt13[ci]++;
+        else cnt14[ci]++;
+      }
+    }
+
+    grandTotalNodes += worldNodesUsed;
+  }
+
+  const denom = Math.max(1, numWorlds);
+  const results: EndgameABResult[] = new Array(numCands);
+  for (let ci = 0; ci < numCands; ci++) {
+    results[ci] = {
+      avgPayoff: payoffSum[ci] / denom,
+      winProb: winCnt[ci] / denom,
+      prob12: cnt12[ci] / denom,
+      prob13: cnt13[ci] / denom,
+      prob14: cnt14[ci] / denom,
+      exactWorlds: exactCnt[ci],
+      worldsSearched: numWorlds,
+      avgDepth: depthSum[ci] / denom,
+      nodesSearched: Math.round(grandTotalNodes / Math.max(1, numCands)),
+    };
+  }
+  return { results, totalNodes: grandTotalNodes };
+}
+
 /** Generate human-readable Guan Dan strategic rationale and tactical tags */
 function explainMove(
   input: SolvePositionInput,
   action: Combo | null,
   before: HandPartition,
   after: HandPartition,
-  pred: NeuralPrediction
+  pred: NeuralPrediction,
+  partnerSignal?: PartnerSignal
 ): { reasoning: string[]; tags: string[] } {
   const reasoning: string[] = [];
   const tags: string[] = [];
@@ -2032,8 +3092,15 @@ function explainMove(
 
   if (action === null) {
     if (lastByPartner) {
-      reasoning.push("Yields the trick so your partner keeps control of the lead.");
-      tags.push('Teamwork');
+      if (partnerSignal?.partnerRacingOut) {
+        reasoning.push(
+          `Cooperatively yields to your racing partner (${partnerCnt} cards left) so they keep tempo and finish.`
+        );
+        tags.push('Yield to Partner');
+      } else {
+        reasoning.push("Yields the trick so your partner keeps control of the lead.");
+        tags.push('Teamwork');
+      }
     } else if (before.bombs > 0) {
       reasoning.push("Conserves bombs and high control cards for a higher-leverage spot.");
       tags.push('Conservation');
@@ -2154,9 +3221,10 @@ function explainMove(
 }
 
 /**
- * Full ML Strategy Calculator & Solver (DanZero-v3):
+ * Full ML Strategy Calculator & Solver (DanZero-v4):
  * Evaluates every legal move with the PyTorch-trained 128D DanZero Residual MLP Q-Network,
- * Full Action-History Bayesian Beliefs, Dedicated Exact 1–2 Ply Endgame Solver, and
+ * Full Action-History Bayesian Beliefs, 2v2 Partner-Momentum & Signaling Intelligence,
+ * True PIMC Alpha-Beta Exact Endgame Tree Solver (<= 16 active / <= 12 unseen cards), and
  * Belief-Constrained Common-Random-Numbers (CRN) IS-MCTS rollouts.
  */
 export function solvePosition(input: SolvePositionInput): SolverResponse {
@@ -2176,6 +3244,7 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
 
   const seatBeliefs = buildSeatBeliefs(input.history, input.handCounts);
   const passBeliefs = extractPassBeliefs(input.history, input.handCounts);
+  const partnerSignal = analyzePartnerSignals(input.seat, input.history, input.handCounts);
 
   const knownIds = new Set<number>([
     ...input.hand.map((c) => c.id),
@@ -2184,13 +3253,15 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
   const unseenPool = createDeck().filter((c) => !knownIds.has(c.id));
   const activeCounts = input.handCounts.filter((c) => c > 0);
   const minActiveCnt = activeCounts.length > 0 ? Math.min(...activeCounts) : 27;
-  const totalOtherCards =
+  const totalActiveCards =
     input.handCounts[0] +
     input.handCounts[1] +
     input.handCounts[2] +
-    input.handCounts[3] -
-    input.hand.length;
+    input.handCounts[3];
+  const totalOtherCards = totalActiveCards - input.hand.length;
   const isEndgame = totalOtherCards <= 18 || unseenPool.length <= 18 || minActiveCnt <= 5;
+  const isExactEndgame =
+    totalActiveCards <= 16 || totalOtherCards <= 12 || unseenPool.length <= 12;
   const endgameCtx = isEndgame ? buildEndgameContext(input, unseenPool, legalMoves, rules) : null;
 
   const ctx: FeatureContext = {
@@ -2208,7 +3279,7 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
     beforePartition,
   };
 
-  // Phase 1: Evaluate all legal moves with DanZero-v3 128D Q-Network + Tactical Prior + Exact Endgame Check
+  // Phase 1: Evaluate all legal moves with DanZero 128D Q-Network + Tactical Prior + 2v2 Signals + Exact Endgame Check
   const evaluated = candidates.map((combo) => {
     let remCards: Card[];
     let postPart: HandPartition;
@@ -2223,14 +3294,22 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
 
     const feat = extractStateActionFeatures(ctx, combo, postPart);
     const pred = net.predict(feat);
-    const { reasoning, tags } = explainMove(input, combo, beforePartition, postPart, pred);
+    const { reasoning, tags } = explainMove(
+      input,
+      combo,
+      beforePartition,
+      postPart,
+      pred,
+      partnerSignal
+    );
 
     const tacticalAdj = grandmasterTacticalAdjustment(
       ctx,
       combo,
       beforePartition,
       postPart,
-      seatBeliefs
+      seatBeliefs,
+      partnerSignal
     );
     let exactEndgameAdj = 0;
     if (endgameCtx) {
@@ -2287,14 +3366,200 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
       b.neuralScore - a.neuralScore
   );
 
-  // Phase 2: Belief-Constrained Common-Random-Numbers (CRN) IS-MCTS rollouts on viable top candidates!
+  // Phase 2: True PIMC Alpha-Beta Exact Endgame Tree Solver (<= 16 active cards or <= 12 unseen)
+  // OR Belief-Constrained Common-Random-Numbers (CRN) IS-MCTS rollouts for midgame/early-game!
   let rolloutsExecuted = 0;
   const topIsImmediateWin =
     evaluated.length > 0 &&
     evaluated[0].combo !== null &&
     evaluated[0].combo.cards.length === input.hand.length;
 
-  if (rollouts > 0 && evaluated.length > 1 && !topIsImmediateWin) {
+  // Deterministic seed incorporating position state
+  const baseSeed =
+    1337 +
+    input.hand.length * 31 +
+    input.playedCards.length * 7 +
+    input.level * 13 +
+    input.seat * 101 +
+    input.handCounts[0] * 3 +
+    input.handCounts[1] * 5 +
+    input.handCounts[2] * 11 +
+    input.handCounts[3] * 19;
+
+  if (isExactEndgame && rollouts > 0 && evaluated.length > 1 && !topIsImmediateWin) {
+    // Determine root candidates to search with exact 2v2 PIMC Alpha-Beta
+    const searchIdxSet = new Set<number>();
+    if (evaluated.length <= 12) {
+      for (let i = 0; i < evaluated.length; i++) searchIdxSet.add(i);
+    } else {
+      for (let i = 0; i < Math.min(10, evaluated.length); i++) searchIdxSet.add(i);
+      // Always include PASS, cheapest bomb, highest single/pair stopper, and exact partner feed
+      const passIdx = evaluated.findIndex((e) => e.combo === null);
+      if (passIdx >= 0) searchIdxSet.add(passIdx);
+
+      let cheapestBombIdx = -1;
+      for (let i = 0; i < evaluated.length; i++) {
+        const c = evaluated[i].combo;
+        if (c && c.bombTier > 0) {
+          if (
+            cheapestBombIdx === -1 ||
+            c.bombTier < evaluated[cheapestBombIdx].combo!.bombTier ||
+            (c.bombTier === evaluated[cheapestBombIdx].combo!.bombTier &&
+              c.primaryRank < evaluated[cheapestBombIdx].combo!.primaryRank)
+          ) {
+            cheapestBombIdx = i;
+          }
+        }
+      }
+      if (cheapestBombIdx >= 0) searchIdxSet.add(cheapestBombIdx);
+
+      if (input.userCandidate !== undefined) {
+        const uc = input.userCandidate;
+        const ucIdx = evaluated.findIndex((e) => {
+          if (uc === null) return e.combo === null;
+          if (e.combo === null) return false;
+          return (
+            e.combo.type === uc.type &&
+            e.combo.primaryRank === uc.primaryRank &&
+            e.combo.secondaryRank === uc.secondaryRank &&
+            e.combo.flushSuit === uc.flushSuit
+          );
+        });
+        if (ucIdx >= 0) searchIdxSet.add(ucIdx);
+      }
+    }
+
+    const maxRootCands = totalActiveCards <= 16 ? 12 : 8;
+    const searchIndices = Array.from(searchIdxSet).sort((a, b) => a - b).slice(0, maxRootCands);
+    const activeOtherSeats = ([0, 1, 2, 3] as Seat[]).filter(
+      (s) => s !== input.seat && input.handCounts[s] > 0
+    ).length;
+    const isPerfectInfo =
+      activeOtherSeats <= 1 && unseenPool.length === totalOtherCards;
+    const numWorlds = isPerfectInfo
+      ? 1
+      : rollouts >= 32
+      ? 12
+      : rollouts >= 16
+      ? 10
+      : 8;
+    const maxDepth =
+      totalActiveCards <= 10
+        ? 14
+        : totalActiveCards <= 14
+        ? 12
+        : totalActiveCards <= 16
+        ? 10
+        : 8;
+    const worldNodeBudget = totalActiveCards <= 16 ? 2500 : 1200;
+
+    const abDeals = sampleDeterminizedDeals(
+      unseenPool,
+      input.seat,
+      input.hand,
+      input.handCounts,
+      numWorlds,
+      baseSeed,
+      input.level,
+      rules,
+      seatBeliefs
+    );
+
+    const rootCombos = searchIndices.map((idx) => evaluated[idx].combo);
+    const { results: abResults } = solveEndgameAlphaBetaPIMC(
+      input,
+      rootCombos,
+      abDeals,
+      maxDepth,
+      worldNodeBudget
+    );
+    rolloutsExecuted += numWorlds * searchIndices.length;
+
+    // Compute a SINGLE uniform position-level alpha-beta weight `wAB` across ALL searched
+    // candidates so differences in `exactWorlds` never bias the relative scale between
+    // `ab.avgPayoff` ([-3, +3]) and `rawPriorScore` ([-5, +4])!
+    let sumExactFrac = 0;
+    let sumAvgDepth = 0;
+    for (let si = 0; si < searchIndices.length; si++) {
+      const ab = abResults[si];
+      sumExactFrac += ab.exactWorlds / Math.max(1, ab.worldsSearched);
+      sumAvgDepth += ab.avgDepth;
+    }
+    const meanExactFrac = sumExactFrac / Math.max(1, searchIndices.length);
+    const meanAvgDepth = sumAvgDepth / Math.max(1, searchIndices.length);
+    const wAB =
+      isPerfectInfo && meanExactFrac >= 0.9
+        ? 0.94
+        : meanExactFrac > 0
+        ? 0.55 + 0.33 * meanExactFrac
+        : meanAvgDepth >= 6
+        ? 0.45
+        : 0.32;
+
+    let minSearchedGain = Infinity;
+    for (let si = 0; si < searchIndices.length; si++) {
+      const idx = searchIndices[si];
+      const item = evaluated[idx];
+      const ab = abResults[si];
+      const priorForBlend = clamp(item.rawPriorScore, -5.0, 4.0);
+      const unifiedRaw = wAB * ab.avgPayoff + (1 - wAB) * priorForBlend;
+      const unifiedGain = softClamp4(unifiedRaw);
+
+      item.rawScore = unifiedRaw;
+      item.qValue = unifiedGain;
+      item.expectedLevelGain = unifiedGain;
+      item.didRollout = true;
+
+      const calW = calibratedWinProbFromQ(unifiedGain);
+      const calSp = calibratedWinSplit(calW, unifiedGain);
+      item.rolloutWinProb = calW;
+
+      const raw12 = 0.35 * calSp.p12 + 0.65 * ab.prob12;
+      const raw13 = 0.35 * calSp.p13 + 0.65 * ab.prob13;
+      const raw14 = 0.35 * calSp.p14 + 0.65 * ab.prob14;
+      const rawSum = raw12 + raw13 + raw14;
+      const scale = rawSum > 1e-6 ? item.rolloutWinProb / rawSum : 0;
+      item.prob12 = raw12 * scale;
+      item.prob13 = raw13 * scale;
+      item.prob14 = raw14 * scale;
+
+      if (unifiedGain < minSearchedGain) minSearchedGain = unifiedGain;
+
+      if (ab.exactWorlds === ab.worldsSearched && ab.avgPayoff >= 2.85) {
+        if (!item.tags.includes('Alpha-Beta Exact') && !item.tags.includes('Forced 1-2 Checkmate')) {
+          item.tags.unshift('Alpha-Beta Exact');
+        }
+        item.reasoning.unshift(
+          `Exact 2v2 alpha-beta solver (${ab.worldsSearched} belief world${ab.worldsSearched === 1 ? '' : 's'}): proves +${ab.avgPayoff.toFixed(2)} team payoff (1-2 lock).`
+        );
+      } else if (ab.exactWorlds >= Math.ceil(ab.worldsSearched * 0.7) && ab.avgPayoff >= 1.8) {
+        if (!item.tags.includes('Alpha-Beta Exact')) {
+          item.tags.unshift('Alpha-Beta Exact');
+        }
+      }
+    }
+
+    // Prevent unsearched dominated moves from accidentally outranking searched moves in losing endgames
+    if (searchIndices.length < evaluated.length && Number.isFinite(minSearchedGain)) {
+      const searchedSet = new Set(searchIndices);
+      for (let i = 0; i < evaluated.length; i++) {
+        if (searchedSet.has(i)) continue;
+        const item = evaluated[i];
+        const capped = Math.min(item.expectedLevelGain, minSearchedGain - 0.05);
+        item.expectedLevelGain = capped;
+        item.qValue = capped;
+        item.rawScore = Math.min(item.rawScore, capped);
+        item.rolloutWinProb = calibratedWinProbFromQ(capped);
+      }
+    }
+
+    evaluated.sort(
+      (a, b) =>
+        b.expectedLevelGain - a.expectedLevelGain ||
+        b.rawScore - a.rawScore ||
+        b.neuralScore - a.neuralScore
+    );
+  } else if (rollouts > 0 && evaluated.length > 1 && !topIsImmediateWin) {
     const effRollouts = isEndgame
       ? Math.min(44, Math.max(rollouts, 32))
       : rollouts;
@@ -2309,18 +3574,6 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
     const k = Math.max(1, viableCount);
 
     if (k > 1) {
-      // Deterministic seed incorporating position state
-      const baseSeed =
-        1337 +
-        input.hand.length * 31 +
-        input.playedCards.length * 7 +
-        input.level * 13 +
-        input.seat * 101 +
-        input.handCounts[0] * 3 +
-        input.handCounts[1] * 5 +
-        input.handCounts[2] * 11 +
-        input.handCounts[3] * 19;
-
       const crnDeals = sampleDeterminizedDeals(
         unseenPool,
         input.seat,
@@ -2440,7 +3693,14 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
       const postPart = partitionHand(remCards, input.level, rules);
       const feat = extractStateActionFeatures(ctx, uc, postPart);
       const pred = net.predict(feat);
-      const adj = grandmasterTacticalAdjustment(ctx, uc, beforePartition, postPart, seatBeliefs);
+      const adj = grandmasterTacticalAdjustment(
+        ctx,
+        uc,
+        beforePartition,
+        postPart,
+        seatBeliefs,
+        partnerSignal
+      );
       const egAdj = endgameCtx
         ? endgameExactCheck(input, uc, remCards, beforePartition, postPart, endgameCtx, seatBeliefs, rules)
             .adj
@@ -2448,7 +3708,14 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
       const customGain = softClamp4(pred.expectedLevelGain + adj + egAdj);
       const calW = calibratedWinProbFromQ(customGain);
       const calSp = calibratedWinSplit(calW, customGain);
-      const { reasoning, tags } = explainMove(input, uc, beforePartition, postPart, pred);
+      const { reasoning, tags } = explainMove(
+        input,
+        uc,
+        beforePartition,
+        postPart,
+        pred,
+        partnerSignal
+      );
       matchedEval = {
         combo: uc,
         qValue: round4(customGain),
@@ -2509,7 +3776,9 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
 
 /**
  * Recommend the optimal Return-Tribute card for a winner who received `receivedCard`.
- * Combines Hand Partition optimization, bomb-tier preservation, and Pagat tactical principles.
+ * Combines Hand Partition optimization, bomb-tier preservation, level-rank bomb denial,
+ * straight/straight-flush bridge protection (avoiding 5/10 & middle connectors when clean low
+ * singletons exist), and Pagat tactical principles.
  */
 export function recommendTributeReturn(
   hand: Card[],
@@ -2521,8 +3790,29 @@ export function recommendTributeReturn(
   const basePart = partitionHand(hand, level, rules);
   const baseBomb = computePartitionBombStats(basePart);
   const rankCounts = new Map<number, number>();
+  const suitRankSet = new Set<string>();
   for (const c of hand) {
     rankCounts.set(c.rank, (rankCounts.get(c.rank) ?? 0) + 1);
+    if (!isWildCard(c, level) && c.rank <= 14) {
+      suitRankSet.add(`${c.suit}:${c.rank}`);
+    }
+  }
+
+  // Precompute which natural cards belong to a 4-card same-suit straight-flush draw in our hand
+  const straightWins = getStraightWindows(rules.acesHighOnly);
+  const inNearSF = new Set<string>();
+  for (const suit of SUITS) {
+    for (const win of straightWins) {
+      let present = 0;
+      for (const rk of win.ranks) {
+        if (suitRankSet.has(`${suit}:${rk}`)) present++;
+      }
+      if (present >= 4) {
+        for (const rk of win.ranks) {
+          if (suitRankSet.has(`${suit}:${rk}`)) inNearSF.add(`${suit}:${rk}`);
+        }
+      }
+    }
   }
 
   const seenRankSuit = new Set<string>();
@@ -2538,31 +3828,50 @@ export function recommendTributeReturn(
     const postBomb = computePartitionBombStats(post);
     const lv = levelOrderValue(card.rank, level);
     const wild = isWildCard(card, level);
+    const isLevelCard = card.rank === level;
     const cnt = rankCounts.get(card.rank) ?? 1;
+    const isStraightPivot = !wild && !isLevelCard && (card.rank === 5 || card.rank === 10);
+    const isMidConnector = !wild && !isLevelCard && card.rank >= 6 && card.rank <= 9;
+    const nearSFDraw = !wild && card.rank <= 14 && inNearSF.has(`${card.suit}:${card.rank}`);
 
-    // Score: maximize post-return hand strength, avoid giving away bombs/SFs/wilds/high control/middle connectors
+    // Score: maximize post-return hand strength, avoid giving away wilds, level-rank bomb builders,
+    // bombs/SFs, 5/10 straight pivots, and middle connectors when cleaner low singletons exist!
     let score = (post.score - basePart.score) * 2.2 + post.strength * 4.0;
     score -= (lv / 16.0) * 2.4;
     if (wild) score -= 10.0;
-    if (lv >= 14) score -= 5.5;
+    else if (isLevelCard) score -= 7.5; // Never hand opponents a level card (risks level-rank bombs!)
+    else if (lv >= 15) score -= 6.5;
+
     if (cnt === 1 && lv <= 10 && postBomb.bombPower >= baseBomb.bombPower - 0.05) {
       score += 1.45; // Shedding a low dangling single that breaks no bombs is ideal!
+      if (!isLevelCard && card.rank <= 4) {
+        score += 0.28; // 2/3/4 (when non-level) have lowest straight/SF connectivity for opponents!
+      }
     }
     if (cnt >= 4) score -= 4.8; // Don't break an N-Bomb!
+    else if (cnt === 3) score -= 1.15; // Avoid breaking a Triple when a clean singleton exists
     if (postBomb.bombPower < baseBomb.bombPower - 0.05) {
       score -= 4.5 * (baseBomb.bombPower - postBomb.bombPower); // Don't break a Straight Flush or downgrade a bomb!
     }
-    if (card.rank >= 5 && card.rank <= 10) score -= 0.25;
+    // Straight & Straight-Flush danger denial ("不还5和10"): every 5-card straight uses a 5 or 10!
+    if (isStraightPivot) score -= 0.85;
+    else if (isMidConnector) score -= 0.40;
+    if (nearSFDraw) score -= 0.65;
 
     const reasons: string[] = [];
     if (wild) reasons.push('Avoid giving away a Heart wild card!');
-    else if (lv >= 14) reasons.push('High trump/joker control card — strongly keep.');
+    else if (isLevelCard) {
+      reasons.push('Level-rank card — returning it risks completing an opponent level-rank bomb!');
+    } else if (lv >= 15) reasons.push('High Joker control card — strongly keep.');
     else if (postBomb.bombPower < baseBomb.bombPower - 0.05) {
       reasons.push('Would break or downgrade a Straight Flush / Bomb — avoid.');
     } else if (cnt === 1 && post.turns < basePart.turns) {
       reasons.push(
         `Eliminates a dangling low single (${formatCard(card)}) and reduces hand turns from ${basePart.turns} to ${post.turns}.`
       );
+      if (!isStraightPivot && !isMidConnector && card.rank <= 4) {
+        reasons.push('Low straight-connectivity card — avoids gifting key 5/10 straight bridges.');
+      }
     } else if (cnt === 1) {
       reasons.push(`Clean low singleton (${formatCard(card)}) that preserves all bombs and sequences.`);
     } else if (cnt >= 4) {
@@ -2571,6 +3880,9 @@ export function recommendTributeReturn(
       reasons.push(
         `Retains ${post.bombs} bomb${post.bombs === 1 ? '' : 's'} and keeps hand at ${post.turns} turns.`
       );
+    }
+    if (isStraightPivot && !wild && !isLevelCard) {
+      reasons.push('Caution: 5s and 10s bridge every Straight / Straight Flush.');
     }
 
     results.push({

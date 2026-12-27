@@ -49,7 +49,7 @@ export function ensureLocalModelReady(): Promise<void> {
   if (!weightsPromise) {
     weightsPromise = fetch('./weights.json')
       .then((res) => {
-        if (!res.ok) throw new Error(`Failed to load DanZero-v3 weights (${res.status})`);
+        if (!res.ok) throw new Error(`Failed to load DanZero-v4 weights (${res.status})`);
         return res.json();
       })
       .then((data: ModelWeightsFile) => {
@@ -206,7 +206,7 @@ export class LocalBrowserRoom {
         id: `sys_${Date.now()}`,
         sender: 'Browser Engine',
         seat: null,
-        text: 'Running 100% client-side with PyTorch-trained DanZero-v3 + Bayesian CRN IS-MCTS & Endgame Solver.',
+        text: 'Running 100% client-side with PyTorch-trained DanZero-v4 + PIMC Alpha-Beta Exact Endgame Solver & Bayesian CRN IS-MCTS.',
         timestamp: Date.now(),
       },
     ];

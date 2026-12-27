@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Inside a Guan Dan AI — DanZero-v2</title>
+<title>Inside a Guan Dan AI — DanZero-v4</title>
 <script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js"}}</script>
 </head>
 <body>
@@ -12,26 +12,26 @@ import { RoundedBoxGeometry } from "/node_modules/three/examples/jsm/geometries/
 import { ExplainerStage } from "/core/runtime/stage.js";
 import { clamp, createRng, lerp, smoothstep as ramp, stagger } from "/core/runtime/motion.js";
 
-// Exact 7-act timeline calibrated to Kokoro neural narration
+// Exact 7-act timeline calibrated to Kokoro neural narration (am_michael, 0.85s breathing room/act)
 const T = {
   introEnd: 16.50,
-  vecEnd: 26.89,
-  invEnd: 40.35,
-  mlpEnd: 58.99,
-  extrapEnd: 74.39,
-  dupMid: 85.40,
-  dupEnd: 93.65,
-  total: 107.03,
+  vecEnd: 27.57,
+  invEnd: 41.03,
+  mlpEnd: 59.48,
+  extrapEnd: 79.96,
+  dupMid: 89.20,
+  dupEnd: 96.85,
+  total: 114.13,
 };
 
 const chapters = [
   { start: 0, end: T.introEnd, title: "Inside a Guan Dan AI" },
-  { start: T.introEnd, end: T.vecEnd, title: "112-dim state-action vector" },
-  { start: T.vecEnd, end: T.invEnd, title: "Level-invariant encoding" },
-  { start: T.invEnd, end: T.mlpEnd, title: "127,687-parameter Residual MLP" },
-  { start: T.mlpEnd, end: T.extrapEnd, title: "Fixing Trick-1 bomb hallucinations" },
-  { start: T.extrapEnd, end: T.dupEnd, title: "2v2 duplicate tournaments" },
-  { start: T.dupEnd, end: T.total, title: "Intuition + CRN search" },
+  { start: T.introEnd, end: T.vecEnd, title: "128D state-action vector" },
+  { start: T.vecEnd, end: T.invEnd, title: "Level-invariant Slot 14" },
+  { start: T.invEnd, end: T.mlpEnd, title: "166,407-param Residual MLP" },
+  { start: T.mlpEnd, end: T.extrapEnd, title: "Counterfactual self-play" },
+  { start: T.extrapEnd, end: T.dupEnd, title: "2v2 duplicate benchmarks" },
+  { start: T.dupEnd, end: T.total, title: "Neural + Bayesian + Endgame" },
 ];
 
 const st = new ExplainerStage({
@@ -45,20 +45,20 @@ const st = new ExplainerStage({
     { t: 0.15, sfx: "sub_drop", gain: 0.72 },
     { t: 15.90, sfx: "whoosh", gain: 0.65 },
     { t: 17.20, sfx: "radar_ping", gain: 0.55 },
-    { t: 26.55, sfx: "whoosh", gain: 0.65 },
-    { t: 31.20, sfx: "chime", gain: 0.72 },
-    { t: 40.05, sfx: "whoosh", gain: 0.68 },
-    { t: 45.50, sfx: "riser", gain: 0.62 },
-    { t: 52.80, sfx: "chime", gain: 0.68 },
-    { t: 58.70, sfx: "whoosh", gain: 0.65 },
-    { t: 66.20, sfx: "sub_drop", gain: 0.80 },
-    { t: 69.50, sfx: "chime", gain: 0.66 },
-    { t: 74.10, sfx: "whoosh", gain: 0.65 },
-    { t: 79.40, sfx: "pop", gain: 0.62 },
-    { t: 85.30, sfx: "whoosh", gain: 0.60 },
-    { t: 89.20, sfx: "chime", gain: 0.68 },
-    { t: 93.40, sfx: "whoosh", gain: 0.65 },
-    { t: 98.20, sfx: "chime", gain: 0.75 },
+    { t: 27.25, sfx: "whoosh", gain: 0.65 },
+    { t: 31.90, sfx: "chime", gain: 0.72 },
+    { t: 40.70, sfx: "whoosh", gain: 0.68 },
+    { t: 46.20, sfx: "riser", gain: 0.62 },
+    { t: 53.50, sfx: "chime", gain: 0.68 },
+    { t: 59.15, sfx: "whoosh", gain: 0.65 },
+    { t: 68.40, sfx: "sub_drop", gain: 0.80 },
+    { t: 72.20, sfx: "chime", gain: 0.66 },
+    { t: 79.65, sfx: "whoosh", gain: 0.65 },
+    { t: 84.80, sfx: "pop", gain: 0.62 },
+    { t: 89.10, sfx: "whoosh", gain: 0.60 },
+    { t: 92.80, sfx: "chime", gain: 0.68 },
+    { t: 96.55, sfx: "whoosh", gain: 0.65 },
+    { t: 103.80, sfx: "chime", gain: 0.75 },
   ],
 });
 
@@ -66,12 +66,12 @@ st.meta.bgm = "editorial_pulse";
 st.meta.lang = "en";
 st.meta.narration = [
   { at: 0.35, text: "How does a neural network look at twenty-seven Guan Dan cards and choose a winning play? If you took machine learning in college, the core idea is still familiar: turn the board into a vector, and pass it through tunable matrices." },
-  { at: 16.50, text: "We encode your hand, every unseen card left in the deck, the active level card, and one candidate play into one hundred twelve numbers." },
-  { at: 26.89, text: "One clever shortcut: whichever rank matches the current level always maps into slot fourteen. That makes the network level-invariant—one brain masters every level from two to Ace." },
-  { at: 40.35, text: "That vector flows through three hidden layers of two hundred twenty-four neurons, linked by residual skip paths. Multiply the matrix sizes, add the biases, and you get exactly one hundred twenty-seven thousand, six hundred eighty-seven trainable weights." },
-  { at: 58.99, text: "Early on, the model never saw an expert waste a bomb on trick one—so it wildly overestimated one. Training on negative blunders with a ranking loss pushes bad bombs down, and lifts true winners." },
-  { at: 74.39, text: "To test it fairly, every head-to-head match is still two-versus-two. We deal the exact same four hands twice and rotate the teams ninety degrees, so luck cancels out—ninety-eight point five percent against greedy, and fifty-one percent against our strong heuristic." },
-  { at: 93.65, text: "At game time, this network prunes weak plays in under a millisecond, then Common Random Numbers rollouts break close ties—saving your bombs for the play that wins the hand." },
+  { at: 16.50, text: "We encode your hand, unseen cards, bomb power, seat-order blocking, pass beliefs, and one candidate play into one hundred twenty-eight numbers." },
+  { at: 27.57, text: "One clever shortcut: whichever rank matches the current level always maps into slot fourteen. That makes the network level-invariant—one brain masters every level from two to Ace." },
+  { at: 41.03, text: "That vector flows through three hidden layers of two hundred fifty-six neurons, linked by residual skip paths. Multiply the matrix sizes, add the biases, and you get exactly one hundred sixty-six thousand, four hundred seven trainable weights." },
+  { at: 59.48, text: "Early models never saw a trick-one bomb blunder, so they wildly overestimated it. Across one hundred five thousand, five hundred self-play league hands, four-way counterfactual contrast with T D lambda and E M A crushes bad bombs and scales past our heuristic." },
+  { at: 79.96, text: "To test fairly, we deal the exact same four hands twice in two-versus-two and rotate teams ninety degrees so luck cancels out—ninety-nine percent against greedy, and sixty-nine point two percent against our strong heuristic." },
+  { at: 96.85, text: "At game time, DanZero-v4 prunes weak plays in under zero point two milliseconds; Bayesian belief rollouts and an exact alpha-beta endgame solver break close ties—saving your bombs for the play that wins the hand." },
 ];
 
 const paper = "#FAF9F5", blue = "#58C4DD", gold = "#FFE36A", red = "#FC6255", green = "#83C167", muted = "#CBCAC7";
@@ -252,7 +252,7 @@ const border = borderLoop(new THREE.Shape(), 3.2, 2.5);
 border.holes.push(borderLoop(new THREE.Path(), 3.15, 2.45));
 const borderGeometry = new THREE.ShapeGeometry(border);
 
-// 6 slabs: Input(112) -> Hidden1(224) -> Hidden2(224) -> Hidden3(224) -> Value(Q) -> Outcomes(6)
+// 6 slabs: Input(128) -> Hidden1(256) -> Hidden2(256) -> Hidden3(256) -> Value(Q) -> Outcomes(6)
 const layers = Array.from({ length: 6 }, (_, i) => {
   const page = group(stack);
   const slab = add(page, box, solid("#DDDBD6", silver));
@@ -347,18 +347,18 @@ function bookend(t, closing) {
     label("Inside a", x, p ? 1105 : 318, p ? 148 : 138, w, paper, alpha, "headline");
     label("Guan Dan", x, (p ? 1288 : 505) - 10 * open, p ? 168 : 158, w, gold, alpha, "headline");
     label("AI", x, (p ? 1496 : 708) - 14 * open, p ? 245 : 228, w, paper, alpha, "headline");
-    const subA = ramp(0.30, 0.42, u) * alpha;
-    label("x ∈ ℝ¹¹²  →  f(x)  →  Q ∈ [−4, +4]", x, p ? 1645 : 865, p ? 44 : 42, w, blue, subA, "equation", "italic");
+    const subA = ramp(0.20, 0.34, u) * alpha;
+    label("DanZero-v4  ·  x ∈ ℝ¹²⁸  →  Q ∈ [−4, +4]", x, p ? 1645 : 865, p ? 42 : 40, w, blue, subA, "equation", "italic");
   } else {
     const rev1 = ramp(0.05, 0.22, u);
     const rev2 = ramp(0.28, 0.46, u);
     const rev3 = ramp(0.50, 0.68, u);
-    label("Intuition filters.", x, p ? 1110 : 320, p ? 98 : 88, w, paper, rev1, "headline");
-    label("CRN search picks:", x, p ? 1255 : 468, p ? 92 : 84, w, blue, rev2, "headline");
-    label("Full House", x, (p ? 1455 : 676) + 22 * (1 - rev3), p ? 168 : 154, w, gold, rev3, "prediction");
+    label("DanZero-v4 prunes.", x, p ? 1110 : 320, p ? 94 : 84, w, paper, rev1, "headline");
+    label("Belief CRN + α–β picks:", x, p ? 1255 : 468, p ? 84 : 76, w, blue, rev2, "headline");
+    label("Full House", x, (p ? 1455 : 676) + 22 * (1 - rev3), p ? 166 : 154, w, gold, rev3, "prediction");
     const y = p ? 1568 : 782, half = p ? 300 : 275;
     stroke([[x - half, y], [x - half + 2 * half * ramp(0.60, 0.82, u), y]], gold, 4, rev3);
-    label("Saves bombs  ·  Wins the hand", x, p ? 1640 : 852, p ? 44 : 40, w, muted, ramp(0.68, 0.85, u), "explanation");
+    label("< 0.2 ms net · 10–140 ms endgame search · Saves bombs", x, p ? 1640 : 852, p ? 38 : 36, w, muted, ramp(0.68, 0.85, u), "explanation");
   }
 }
 
@@ -419,17 +419,17 @@ function layerShot(t) {
   });
 
   expose();
-  heading("Residual MLP · 127,687 weights");
+  heading("Residual MLP · 166,407 weights");
   const eqAlpha = ramp(0.32, 0.46, u);
   const sumAlpha = ramp(0.62, 0.76, u);
-  label("112 → 224 → 224 → 224 → Q + 6 outcomes   (green skip paths: h + f(h))",
+  label("128 → 256 → 256 → 256 → Q + 6 outcomes   (green skip paths: h + f(h))",
     W / 2, s.bottom - (p ? 132 : 84), p ? 44 : 40, s.w - 28, green, eqAlpha, "equation");
-  label("25,312  +  50,400  +  50,400  +  1,575  =  127,687 trainable parameters",
+  label("33,024  +  65,792  +  65,792  +  1,799  =  166,407 trainable parameters",
     W / 2, s.bottom - (p ? 58 : 30), p ? 46 : 44, s.w - 28, gold, sumAlpha, "explanation");
 }
 
 // ============================================================================
-// 2. 3D BEVELED STATE-ACTION CUBES + BRACKETED 112D VECTORS + LEVEL ARCS
+// 2. 3D BEVELED STATE-ACTION CUBES + BRACKETED 128D VECTORS + LEVEL ARCS
 // ============================================================================
 const cubeWords = ["Hand", "Unseen", "Level 8", "Slot 14"];
 const cubeInks = [blue, "#D5DBE0", gold, green];
@@ -598,7 +598,7 @@ function tokenShot(t) {
 
   traceLevelArcs(t, p, focus);
   expose();
-  heading("112-dim state-action vector", 1 - exit);
+  heading("128-dim state-action vector", 1 - exit);
   heading("Level-invariant encoding", ramp(T.vecEnd + 0.1, T.vecEnd + 0.85, t));
 
   const subWords = t < T.vecEnd ? ["Hand", "Unseen", "Level 8", "Play"] : cubeWords;
@@ -608,8 +608,12 @@ function tokenShot(t) {
     const width = 1.72 * Math.min(pt.x - ePts[0], ePts[1] - pt.x);
     const fade = stagger(t, i, T.introEnd + 0.15, 0.11, 0.5);
     label(subWords[i], pt.x, pt.y, p ? 54 : 68, width, cubeInks[i], fade, "token");
-    drawVectorCol(i, pt.x, y + (p ? 124 : 162), s.bottom - (p ? 132 : 34), pitch, t, exit);
+    drawVectorCol(i, pt.x, y + (p ? 124 : 162), s.bottom - (p ? 156 : 86), pitch, t, exit);
   });
+
+  const vecCapA = ramp(T.introEnd + 1.5, T.introEnd + 2.5, t) * (1 - exit);
+  label("Hand · Unseen · Bomb-tier power · Seat blocking (顶下家) · Pass-history beliefs",
+    W / 2, s.bottom - (p ? 76 : 32), p ? 40 : 38, s.w - 28, blue, vecCapA, "explanation");
 
   const capA = ramp(T.vecEnd + 3.0, T.vecEnd + 4.1, t);
   label("Whichever rank is active always maps to Slot 14  ·  1 brain masters all 13 levels",
@@ -631,7 +635,7 @@ const extrapTowers = extrapNames.map((_, i) => {
 function extrapShot(t) {
   const { isPortrait: p, safe: s, W } = st;
   const u = clamp((t - T.mlpEnd) / (T.extrapEnd - T.mlpEnd));
-  const fix = ramp(0.46, 0.66, u); // Dramatic collapse when negative blunder samples arrive!
+  const fix = ramp(0.42, 0.64, u); // Dramatic collapse when 4-way CRN counterfactual contrast arrives!
   const pitch = s.w * (p ? 0.228 : 0.225);
   const base = p ? 1340 : 778;
   const horizon = p ? 390 : 120;
@@ -666,29 +670,11 @@ function extrapShot(t) {
   stroke([[s.left + 24, base], [s.right - 24, base]], paper, 2.5, 0.82);
   expose();
 
-  heading(fix < 0.5 ? "Unseen-move hallucination" : "Corrected by negative blunder loss");
-  const lossA = ramp(0.50, 0.64, u);
+  heading(fix < 0.5 ? "Unseen-move hallucination" : "Counterfactual self-play · 105,500 hands");
+  const lossA = ramp(0.48, 0.62, u);
   if (lossA > 0.01) {
-    const ly = s.top + (p ? 206 : 138);
-    const sc = p ? 0.88 : 1.0;
-    const lx = W / 2;
-    const sym = (txt, dx, dy, sz, col = paper, stStyle = "italic") =>
-      st.drawText(txt, lx + dx * sc, ly + dy * sc, {
-        size: sz * sc, color: col, style: stStyle, family: serif, weight: 400,
-        align: "center", baseline: "middle", alpha: lossA, role: "equation", shadowColor: "#000", shadowBlur: 4,
-      });
-    sym("L", -360, -2, 48, gold);
-    sym("=", -318, 0, 44, paper, "normal");
-    sym("L", -268, -2, 46, blue);
-    sym("SmoothL1", -185, 13, 25, blue, "normal");
-    sym("+", -105, 0, 42, paper, "normal");
-    sym("0.50", -44, 0, 42, paper, "normal");
-    sym("L", 16, -2, 46, blue);
-    sym("CE", 50, 13, 25, blue, "normal");
-    sym("+", 98, 0, 42, paper, "normal");
-    sym("1.55", 160, 0, 42, paper, "normal");
-    sym("L", 220, -2, 46, green);
-    sym("ListNet", 282, 13, 25, green, "normal");
+    label("4-way CRN Action-Contrast  +  TD(λ)  +  EMA   ·   4.07M samples (Apple MPS)",
+      W / 2, s.top + (p ? 206 : 138), p ? 40 : 40, s.w - 30, blue, lossA, "equation");
   }
 
   extrapTowers.forEach((tower, i) => {
@@ -704,14 +690,14 @@ function extrapShot(t) {
     label(extrapNames[i], top.x, base + (p ? 76 : 56), p ? 52 : 56, pitch * 0.90, col, 1, "candidate");
     if (i === 0 && fix > 0.35) {
       const ulY = base + (p ? 124 : 98), half = p ? 95 : 106;
-      stroke([[top.x - half, ulY], [top.x - half + 2 * half * ramp(0.58, 0.82, u), ulY]], gold, 4, fix);
+      stroke([[top.x - half, ulY], [top.x - half + 2 * half * ramp(0.56, 0.80, u), ulY]], gold, 4, fix);
     }
   });
 
   const footText = fix < 0.5
-    ? "Without blunder examples, the network extrapolates wildly on Trick-1 bombs"
-    : "Negative self-play rollouts + ListNet ranking pull bad bombs down to −2.85";
-  label(footText, W / 2, s.bottom - (p ? 68 : 30), p ? 42 : 40, s.w - 32, fix < 0.5 ? red : green, 1, "explanation");
+    ? "Without blunder contrast, the network extrapolates wildly on Trick-1 bombs"
+    : "Counterfactual contrast + TD(λ) + EMA crush bad bombs and scale past the heuristic";
+  label(footText, W / 2, s.bottom - (p ? 68 : 30), p ? 40 : 38, s.w - 32, fix < 0.5 ? red : green, 1, "explanation");
 }
 
 // ============================================================================
@@ -733,7 +719,7 @@ const cardDecks = [
   return deck;
 });
 
-// Rotating team rig: DanZero-v2 (cyan N-S) vs Baseline (coral E-W) -> rotates 90 deg around Y!
+// Rotating team rig: DanZero-v4 (cyan N-S) vs Baseline (coral E-W) -> rotates 90 deg around Y!
 const teamRig = group(tableGroup);
 const barBlue = add(teamRig, box, basic({ color: blue, transparent: true, opacity: 0.75 }));
 barBlue.scale.set(0.06, 0.04, 4.4); barBlue.position.y = 0.11;
@@ -741,8 +727,8 @@ const barRed = add(teamRig, box, basic({ color: red, transparent: true, opacity:
 barRed.scale.set(4.4, 0.04, 0.06); barRed.position.y = 0.11;
 
 const seats = [
-  { pos: [0, 0.34, -2.35], col: blue, tag: "DanZero" },
-  { pos: [0, 0.34, 2.35], col: blue, tag: "DanZero" },
+  { pos: [0, 0.34, -2.35], col: blue, tag: "DanZero-v4" },
+  { pos: [0, 0.34, 2.35], col: blue, tag: "DanZero-v4" },
   { pos: [2.35, 0.34, 0], col: red, tag: "Baseline" },
   { pos: [-2.35, 0.34, 0], col: red, tag: "Baseline" },
 ].map(({ pos, col, tag }) => {
@@ -753,11 +739,11 @@ const seats = [
   return { cube, col, tag };
 });
 
-// 6B: 200-Game Duplicate Benchmark 3D Towers
+// 6B: Held-Out 400g / 600g Duplicate Benchmark 3D Towers
 const benchGroup = group();
 const benchSpecs = [
-  { name: "vs Greedy AI", pct: 98.5, sub: "+3.79 levels · 93% double wins", col: green },
-  { name: "vs Strong Heuristic", pct: 51.0, sub: "+0.06 levels · < 0.2 ms/move", col: blue },
+  { name: "vs Greedy AI (400g)", pct: 99.0, sub: "+3.85 avg levels · 95% double wins", col: green },
+  { name: "vs Strong Heuristic (600g)", pct: 69.2, sub: "+1.25 avg levels · 41% double wins", col: blue },
 ];
 const benchTowers = benchSpecs.map((b) => {
   const tower = add(benchGroup, box, solid(b.col, pigment));
@@ -782,7 +768,7 @@ function duplicateShot(t) {
     expose();
     heading("2v2 duplicate head-to-head");
     const sub = swap < 0.5
-      ? "Game 1:  DanZero-v2 (North + South)  vs  Baseline (East + West)"
+      ? "Game 1:  DanZero-v4 (North + South)  vs  Baseline (East + West)"
       : "Game 2:  Exact same 4 hands — teams rotate 90° so card luck cancels out";
     label(sub, W / 2, s.bottom - (p ? 102 : 44), p ? 44 : 42, s.w - 30, swap < 0.5 ? blue : gold, 1, "explanation");
 
@@ -791,7 +777,7 @@ function duplicateShot(t) {
       if (idx === 1 || idx === 3) return; // Label 1 representative of each 2-player team cleanly to avoid crowding
       const wp = cube.localToWorld(V(0, 0.9, 0));
       const pt = project(wp);
-      label(tag, pt.x, pt.y - 18, p ? 42 : 40, 240, col, 1, "label");
+      label(tag, pt.x, pt.y - 18, p ? 42 : 40, 260, col, 1, "label");
     });
   } else {
     const u = clamp((t - T.dupMid) / (T.dupEnd - T.dupMid));
@@ -815,7 +801,7 @@ function duplicateShot(t) {
     });
 
     expose();
-    heading("200-game duplicate results");
+    heading("Held-out 2v2 duplicate results");
     label("50% parity", s.right - (p ? 120 : 130), y50 - 26, p ? 36 : 34, 220, gold, 0.92, "label");
 
     benchTowers.forEach((tower, i) => {
@@ -823,8 +809,8 @@ function duplicateShot(t) {
       const top = project(tower.localToWorld(V(0, 0.5, 0)));
       const apex = project(tower.localToWorld(V(-0.5, 0.5, -0.5)));
       label((b.pct * grow).toFixed(1) + "%", top.x, apex.y - (p ? 54 : 48), p ? 68 : 72, 340, b.col, 1, "probability");
-      label(b.name, top.x, base + (p ? 74 : 56), p ? 56 : 58, 460, paper, 1, "candidate");
-      label(b.sub, top.x, base + (p ? 132 : 108), p ? 36 : 34, 520, muted, ramp(0.20, 0.42, u), "explanation");
+      label(b.name, top.x, base + (p ? 74 : 56), p ? 48 : 54, p ? 420 : 540, paper, 1, "candidate");
+      label(b.sub, top.x, base + (p ? 132 : 108), p ? 32 : 34, p ? 430 : 560, muted, ramp(0.20, 0.42, u), "explanation");
     });
   }
 }
