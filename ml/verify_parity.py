@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import torch
 
-from features import FEATURE_DIM, extract_state_action_features
+from features import FEATURE_DIM, extract_batch_features, extract_state_action_features
 from guandan_env import (
     BOMB_TIER,
     Card,
@@ -32,7 +32,7 @@ from guandan_env import (
     generate_legal_moves,
     level_order_value,
 )
-from model import GuanDanQNet
+from model import DanZeroV5Net, GuanDanQNet
 
 
 def card_to_js(c: Card) -> Dict[str, Any]:
@@ -331,7 +331,22 @@ const results = payload.cases.map((tc) => {
   };
 });
 
-process.stdout.write(JSON.stringify({ modelInputDim: weights.inputDim, results }));
+let v5Check = null;
+if (payload.v5Weights && payload.v5Feats) {
+  const v5Net = new GuanDanNeuralNet(payload.v5Weights);
+  const featArrs = payload.v5Feats.map((f) => new Float32Array(f));
+  const out = v5Net.predictSet(featArrs);
+  const outQ = v5Net.predictSetQ(featArrs);
+  v5Check = {
+    stateValue: out.stateValue,
+    stateValueQ: outQ.stateValue,
+    qValues: Array.from(outQ.qValues),
+    expectedLevelGains: out.preds.map((p) => p.expectedLevelGain),
+    winProbs: out.preds.map((p) => p.winProb),
+  };
+}
+
+process.stdout.write(JSON.stringify({ modelInputDim: weights.inputDim, results, v5Check }));
 """
 
 
@@ -342,27 +357,51 @@ def main() -> None:
         w = json.load(fp)
 
     model_dim = int(w["inputDim"])
-    model = GuanDanQNet(input_dim=model_dim, hidden_dim=w["hiddenDim"])
-    with torch.no_grad():
-        for py_name, js_name in [
-            ("fc1", "fc1"),
-            ("fc2", "fc2"),
-            ("fc3", "fc3"),
-            ("value_head", "valueHead"),
-            ("outcome_head", "outcomeHead"),
-        ]:
-            layer = getattr(model, py_name)
-            layer.weight.copy_(torch.tensor(w["layers"][js_name]["weight"], dtype=torch.float32))
-            layer.bias.copy_(torch.tensor(w["layers"][js_name]["bias"], dtype=torch.float32))
+    is_v5_weights = "ctxProj" in w["layers"]
+    if is_v5_weights:
+        model = DanZeroV5Net(input_dim=model_dim, hidden_dim=w["hiddenDim"])
+        mean, std = model.load_from_json_dict(w)
+    else:
+        model = GuanDanQNet(input_dim=model_dim, hidden_dim=w["hiddenDim"])
+        mean, std = model.load_from_json_dict(w)
     model.eval()
-
-    mean = np.array(w["featureMean"], dtype=np.float32)
-    std = np.array(w["featureStd"], dtype=np.float32)
     std_safe = np.where(std > 1e-6, std, 1.0)
 
     cases = build_test_cases()
+
+    # Add random real-game history states across levels to stress-test all 192D features!
+    rng = random.Random(202605)
+    for g_idx in range(4):
+        sim = HandSimulator(level=2 + (g_idx * 4) % 13, rng=rng)
+        for step_i in range(25):
+            if sim.done:
+                break
+            hand = sim.hands[sim.current_turn]
+            legal = generate_legal_moves(hand, sim.last_combo, sim.level)
+            cands = list(legal) + ([None] if sim.last_combo is not None else [])
+            if step_i in (8, 18) and len(cands) >= 2:
+                hc = (len(sim.hands[0]), len(sim.hands[1]), len(sim.hands[2]), len(sim.hands[3]))
+                for pick_k, act in enumerate((cands[0], cands[-1])):
+                    cases.append(
+                        {
+                            "name": f"rand_g{g_idx}_s{step_i}_a{pick_k}",
+                            "level": sim.level,
+                            "seat": sim.current_turn,
+                            "hand": list(hand),
+                            "handCounts": hc,
+                            "lastCombo": sim.last_combo,
+                            "lastComboSeat": sim.last_combo_seat,
+                            "playedCards": list(sim.played_cards),
+                            "finishOrder": list(sim.finish_order),
+                            "history": list(sim.history),
+                            "action": act,
+                        }
+                    )
+            sim.step(cands[rng.randrange(len(cands))] if cands else None)
+
     py_results = []
     js_payload_cases = []
+    max_batch_diff = 0.0
 
     for tc in cases:
         feat = extract_state_action_features(
@@ -377,6 +416,24 @@ def main() -> None:
             action=tc["action"],
             history=tc["history"],
         )
+        batch_f = extract_batch_features(
+            seat=tc["seat"],
+            hand=tc["hand"],
+            level=tc["level"],
+            hand_counts=tc["handCounts"],
+            last_combo=tc["lastCombo"],
+            last_combo_seat=tc["lastComboSeat"],
+            played_cards=tc["playedCards"],
+            finish_order=tc["finishOrder"],
+            actions=[tc["action"]],
+            history=tc["history"],
+        )[0]
+        b_diff = float(np.abs(feat - batch_f).max())
+        max_batch_diff = max(max_batch_diff, b_diff)
+        if b_diff > 0.0:
+            bad_b = np.where(np.abs(feat - batch_f) > 0.0)[0]
+            raise AssertionError(f"Py single vs batch mismatch on {tc['name']} at {bad_b.tolist()}")
+
         assert feat.shape == (FEATURE_DIM,), f"Expected {FEATURE_DIM}D, got {feat.shape}"
         x_norm = torch.from_numpy((feat[:model_dim] - mean) / std_safe).unsqueeze(0)
         with torch.no_grad():
@@ -407,10 +464,58 @@ def main() -> None:
             }
         )
 
+    # Also test DanZeroV5Net Cross-Action Set-Context PyTorch <-> TS parity!
+    torch.manual_seed(1234)
+    v5_net = DanZeroV5Net(input_dim=FEATURE_DIM, hidden_dim=64, state_hidden=32, dropout=0.0)
+    v5_net.eval()
+    v5_mean = np.zeros(FEATURE_DIM, dtype=np.float32)
+    v5_std = np.ones(FEATURE_DIM, dtype=np.float32)
+    v5_set_feats = np.stack([r["features"] for r in py_results[:6]], axis=0)
+    with torch.no_grad():
+        v5_q, v5_lg, v5_sv = v5_net.forward_set(torch.from_numpy(v5_set_feats).unsqueeze(0))
+        v5_q_np = np.clip(v5_q.squeeze(0).numpy(), -4.0, 4.0)
+        v5_probs_np = torch.softmax(v5_lg.squeeze(0), dim=-1).numpy()
+        v5_wp_np = v5_probs_np[:, :3].sum(axis=-1)
+        v5_sv_val = float(np.clip(v5_sv.item(), -4.0, 4.0))
+
+    def pack_l(layer):
+        return {
+            "weight": layer.weight.detach().numpy().tolist(),
+            "bias": layer.bias.detach().numpy().tolist(),
+        }
+
+    v5_weights_json = {
+        "version": "5.0.0-test",
+        "architecture": "DanZero-v5-test",
+        "inputDim": FEATURE_DIM,
+        "hiddenDim": 64,
+        "trainedEpisodes": 0,
+        "trainingSamples": 0,
+        "trainedAt": "",
+        "benchmark": {"gamesPlayed": 0, "winRateVsGreedy": 0, "winRateVsHeuristic": 0, "avgLevelGainVsHeuristic": 0, "doubleWinRateVsHeuristic": 0},
+        "trainingHistory": [],
+        "featureMean": v5_mean.tolist(),
+        "featureStd": v5_std.tolist(),
+        "layers": {
+            "fc1": pack_l(v5_net.fc1),
+            "fc2": pack_l(v5_net.fc2),
+            "fc3": pack_l(v5_net.fc3),
+            "ctxProj": pack_l(v5_net.ctx_proj),
+            "valueHead": pack_l(v5_net.value_head),
+            "outcomeHead": pack_l(v5_net.outcome_head),
+            "stateFc": pack_l(v5_net.state_fc),
+            "stateHead": pack_l(v5_net.state_head),
+        },
+    }
+
     proc = subprocess.run(
         ["npx", "tsx", "-e", TS_PARITY_HARNESS],
         cwd=str(root_dir),
-        input=json.dumps({"cases": js_payload_cases}),
+        input=json.dumps({
+            "cases": js_payload_cases,
+            "v5Weights": v5_weights_json,
+            "v5Feats": v5_set_feats.tolist(),
+        }),
         text=True,
         capture_output=True,
         check=True,
@@ -440,12 +545,19 @@ def main() -> None:
                 print(f"   idx {idx}: py={py_f[idx]!r} ts={ts_f[idx]!r}")
         else:
             print(
-                f"[PASS] {py_r['name']:36s} | 128D feat_diff={case_max:.3e} | "
-                f"val_diff={val_diff:.3e} | wp_diff={wp_diff:.3e} | "
-                f"BlockI[112..127]={np.round(py_f[112:], 3).tolist()}"
+                f"[PASS] {py_r['name']:36s} | 192D feat_diff={case_max:.3e} | "
+                f"val_diff={val_diff:.3e} | wp_diff={wp_diff:.3e}"
             )
 
-    # Sanity-check specific Block I semantic assertions!
+    v5_ts = ts_out["v5Check"]
+    v5_q_diff = float(np.abs(v5_q_np - np.array(v5_ts["qValues"])).max())
+    v5_wp_diff = float(np.abs(v5_wp_np - np.array(v5_ts["winProbs"])).max())
+    v5_sv_diff = abs(v5_sv_val - v5_ts["stateValue"])
+    print(
+        f"[V5 SET-CONTEXT PARITY] max_q_diff={v5_q_diff:.3e} | max_wp_diff={v5_wp_diff:.3e} | sv_diff={v5_sv_diff:.3e}"
+    )
+
+    # Sanity-check Block I & Block J semantic assertions!
     by_name = {r["name"]: r["features"] for r in py_results}
     assert abs(float(by_name["lv2_sf_downgrade"][114]) - 3.0 / 9.0) < 1e-6, "SF beforeMaxBombTier should be 3/9"
     assert abs(float(by_name["lv2_sf_downgrade"][115]) - 1.0 / 9.0) < 1e-6, "Downgraded afterMaxBombTier should be 1/9"
@@ -458,12 +570,15 @@ def main() -> None:
     assert by_name["lv8_safe_partner_feed"][118] == 1.0, "Safe partner feed when rightOpp=12 must fire"
     assert by_name["lv8_rightOpp1_low_single_danger"][117] == 1.0, "Low single into 1-card rightOpp must trigger danger"
     assert by_name["lv8_rightOpp5_straight_danger"][117] == 1.0, "Low 5-card into 5-card rightOpp must trigger danger"
+    assert by_name["lv2_sf_play_bomb"][146] > 0.0 and by_name["lv2_sf_play_bomb"][147] == 0.0, "Tier3+ bomb count delta must fire"
+    assert by_name["lvA_follow_pass"][183] == 1.0, "Partner 1st-out 1-2 opportunity flag must fire"
 
     print(
         f"\nSUMMARY ({len(cases)} cases, modelInputDim={model_dim}, FEATURE_DIM={FEATURE_DIM}): "
-        f"max_feat_diff={max_feat_diff:.3e} | max_val_diff={max_val_diff:.3e} | max_wp_diff={max_wp_diff:.3e}"
+        f"max_feat_diff={max_feat_diff:.3e} | max_batch_diff={max_batch_diff:.3e} | "
+        f"max_val_diff={max_val_diff:.3e} | max_wp_diff={max_wp_diff:.3e}"
     )
-    if max_feat_diff != 0.0 or max_val_diff > 1e-5 or max_wp_diff > 1e-5:
+    if max_feat_diff != 0.0 or max_batch_diff != 0.0 or max_val_diff > 1e-5 or max_wp_diff > 1e-5 or v5_q_diff > 1e-5 or v5_sv_diff > 1e-5:
         sys.exit(1)
 
 

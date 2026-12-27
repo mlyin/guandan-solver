@@ -750,6 +750,7 @@ function auditDecision(state, seat, difficulty, move, gameIdx) {
   });
 
   // 1. Leading low pair into 2-card rightOpp when a beating unseen pair exists & non-pair legal lead exists
+  //    (exempt when leftOpp is at 1 card and the ONLY non-pair alternatives are singles that feed leftOpp)
   if (
     isLeading &&
     rightOppCnt === 2 &&
@@ -759,13 +760,16 @@ function auditDecision(state, seat, difficulty, move, gameIdx) {
     move.primaryRank <= 11 &&
     move.cards.length < hand.length
   ) {
+    const leftOppCnt = handCounts[leftOpp];
     const nonPairAlts = legal.filter((m) => m.type !== 'PAIR' && m.bombTier === 0);
-    if (nonPairAlts.length > 0) {
+    const safeNonPairAlts =
+      leftOppCnt === 1 ? nonPairAlts.filter((m) => m.type !== 'SINGLE') : nonPairAlts;
+    if (safeNonPairAlts.length > 0) {
       const unseen = computeUnseenCounts(hand, state.playedCards, level);
       if (canUnseenBeatPair(move.primaryRank, unseen)) {
         recordBlunder(
           'LOW_PAIR_INTO_2CARD_RIGHT_OPP',
-          makeDetail({ sampleAlts: nonPairAlts.slice(0, 5).map((m) => m.label) })
+          makeDetail({ sampleAlts: safeNonPairAlts.slice(0, 5).map((m) => m.label) })
         );
       }
     }
@@ -799,7 +803,7 @@ function auditDecision(state, seat, difficulty, move, gameIdx) {
             return true;
           }
           const maxRemLv = rem.reduce((mx, c) => Math.max(mx, levelOrderValue(c.rank, level)), 0);
-          return maxRemLv >= move.primaryRank;
+          return maxRemLv > move.primaryRank;
         });
 
         // For singles-only hands with a high stopper (>=14): holding the stopper to capture rightOpp's
@@ -813,11 +817,13 @@ function auditDecision(state, seat, difficulty, move, gameIdx) {
         const allStoppersBeatable =
           highStoppers.length > 0 &&
           highStoppers.every((hs) => canUnseenBeatSingle(hs.primaryRank, unseen));
+        const totalActive = handCounts[0] + handCounts[1] + handCounts[2] + handCounts[3];
         const stopperCannotBlockNext =
           multiAlts.length === 0 &&
           nonStopperCards.length >= 1 &&
-          nonStopperCards.every((c) => levelOrderValue(c.rank, level) < minUnseenLv) &&
-          (nonStopperCards.length >= 2 || (partnerOut && allStoppersBeatable));
+          ((nonStopperCards.every((c) => levelOrderValue(c.rank, level) < minUnseenLv) &&
+            (nonStopperCards.length >= 2 || (partnerOut && allStoppersBeatable))) ||
+            (totalActive <= 8 && partnerOut && allStoppersBeatable && nonStopperCards.length >= 2));
         const effectiveStoppers = stopperCannotBlockNext ? [] : highStoppers;
 
         if (effectiveMultiAlts.length > 0 || effectiveStoppers.length > 0) {
@@ -835,9 +841,32 @@ function auditDecision(state, seat, difficulty, move, gameIdx) {
     }
   }
 
-  // 3. Bombing partner when not winning immediately
-  if (lastByPartner && move !== null && move.bombTier > 0 && move.cards.length < hand.length) {
-    recordBlunder('BOMBING_PARTNER_NON_WINNING', makeDetail());
+  // 3. Bombing an active partner (or wasting a bomb on a finished partner when rightOpp cannot intercept)
+  //    (exempt exact intercept / 截胡 when partner already finished at 0 cards and rightOpp acts next,
+  //     either to stop <=5-card rightOpp or to lock an immediate 2-turn 1-2 checkmate!)
+  if (
+    lastByPartner &&
+    move !== null &&
+    move.bombTier > 0 &&
+    move.cards.length < hand.length
+  ) {
+    let isLegitFinishedPartnerIntercept = false;
+    if (handCounts[pSeat] === 0 && rightOppCnt > 0) {
+      if (rightOppCnt <= 5) {
+        isLegitFinishedPartnerIntercept = true;
+      } else {
+        const used = new Set(move.cards.map((c) => c.id));
+        const postPart = partitionHand(
+          hand.filter((c) => !used.has(c.id)),
+          level,
+          rules
+        );
+        if (postPart.turns <= 1) isLegitFinishedPartnerIntercept = true;
+      }
+    }
+    if (!isLegitFinishedPartnerIntercept) {
+      recordBlunder('BOMBING_PARTNER_NON_WINNING', makeDetail());
+    }
   }
 
   // 4. Wasting a bomb on Trick 1 lead (when not 1-2 turn checkmate)

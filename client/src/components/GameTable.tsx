@@ -1257,7 +1257,10 @@ export const GameTable: React.FC<GameTableProps> = ({
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-[10px] font-mono text-stone-400">
-                      {coachAdvice.modelInfo.rolloutsRun} rollouts · {coachAdvice.modelInfo.computeMs}ms
+                      {coachAdvice.modelInfo.rolloutsRun > 0
+                        ? `α–β (${coachAdvice.modelInfo.rolloutsRun})`
+                        : '192D Net'}{' '}
+                      · {coachAdvice.modelInfo.computeMs}ms
                     </span>
                     <button
                       onClick={() => setAutoCoach((v) => !v)}
@@ -1317,7 +1320,7 @@ export const GameTable: React.FC<GameTableProps> = ({
                 </div>
                 <p className="text-xs text-stone-300">
                   {coachLoading
-                    ? 'Evaluating candidate plays with DanZero-v4 + Bayesian CRN & exact PIMC α–β endgame search...'
+                    ? 'Evaluating candidate plays with DanZero-v5 192D Set-Context ResNet & exact PIMC α–β endgame search...'
                     : game.phase === 'HAND_OVER' || game.phase === 'MATCH_OVER'
                     ? 'Hand complete — Auto Coach will resume on the next deal.'
                     : `Waiting for ${room.seats[game.currentTurn].name} — Auto Coach will run automatically on your turn.`}

@@ -328,8 +328,8 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                 {(
                   [
                     { id: 'casual', label: 'Casual', sub: 'Soft Neural' },
-                    { id: 'strong', label: 'Strong', sub: 'DanZero-v4 Q-Net' },
-                    { id: 'master', label: 'Master', sub: 'v4 + CRN + α–β' },
+                    { id: 'strong', label: 'Strong', sub: 'DanZero-v5 + α–β' },
+                    { id: 'master', label: 'Master', sub: 'v5 + Deep α–β' },
                   ] as const
                 ).map((d) => (
                   <button

@@ -20,6 +20,12 @@ interface ModelInfoResponse {
     doubleWinRateVsHeuristic: number;
     winRateVsV3?: number;
     avgLevelGainVsV3?: number;
+    winRateVsV4?: number;
+    avgLevelGainVsV4?: number;
+    winRateVsMaster?: number;
+    avgLevelGainVsMaster?: number;
+    gamesVsMaster?: number;
+    eloGainVsMaster?: number;
   };
   trainingHistory: {
     episode: number;
@@ -107,15 +113,15 @@ export const RulesAndModelLab: React.FC = () => {
               Trained Machine Learning Engine
             </div>
             <h2 className="font-display text-2xl font-bold text-amber-100 mt-0.5">
-              DanZero-v4 PyTorch RL Model Lab
+              DanZero-v5 PyTorch RL Model Lab
             </h2>
             <p className="text-xs text-stone-300 mt-1">
-              Trained via Large-Scale PyTorch Self-Play League Deep Reinforcement Learning (128D level-invariant features with bomb-tier, seat-order blocking &amp; pass-history beliefs + 166,407-parameter Residual MLP trained via 4-way CRN counterfactual action-contrast, Retrace/Watkins TD(&lambda;), and Polyak EMA) paired with Bayesian Belief CRN IS-MCTS &amp; an exact PIMC &alpha;&ndash;&beta; endgame solver on official Pagat Guan Dan rules.
+              Trained via Large-Scale PyTorch CTDE Self-Play League Deep Reinforcement Learning (192D level-invariant features with combo inventory, 4-to-SF draws, bomb-tier, seat-order blocking &amp; pass-history beliefs + 766,344-parameter Cross-Action Set-Context ResNet trained with a 512-wide PerfectDou 4-hand Oracle Critic, 4-way CRN counterfactual action-contrast, and Win-First payoff shaping) paired with Bayesian Belief sampling, calibrated tactical invariants &amp; an expanded Win-First exact PIMC &alpha;&ndash;&beta; endgame solver.
             </p>
           </div>
           {modelInfo && (
             <span className="px-3 py-1 rounded-full bg-cyan-500/15 border border-cyan-400/35 font-mono text-xs text-cyan-200">
-              v{modelInfo.version} · {modelInfo.inputDim}D → {modelInfo.hiddenDim}H ResMLP
+              v{modelInfo.version} · {modelInfo.inputDim}D → {modelInfo.hiddenDim}H CtxResNet
             </span>
           )}
         </div>
@@ -129,7 +135,7 @@ export const RulesAndModelLab: React.FC = () => {
                 </div>
                 <div className="text-xs text-stone-300 mt-0.5">Win Rate vs Greedy AI</div>
                 <div className="text-[10px] text-stone-400">
-                  400 duplicate games · +3.85 lv
+                  400 duplicate games · +3.86 lv
                 </div>
               </div>
               <div className="rounded-xl bg-jade-950/75 border border-white/10 p-4">
@@ -164,27 +170,32 @@ export const RulesAndModelLab: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-              {typeof modelInfo.benchmark.winRateVsV3 === 'number' && (
+              {typeof modelInfo.benchmark.winRateVsMaster === 'number' ? (
+                <div className="rounded-xl bg-jade-950/60 border border-emerald-400/30 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-stone-300">
+                    vs Frozen v4 Master ({((modelInfo.benchmark.gamesVsMaster ?? 100000) / 1000).toFixed(0)}k dup)
+                  </span>
+                  <span className="font-mono font-bold text-emerald-300">
+                    {(modelInfo.benchmark.winRateVsMaster * 100).toFixed(2)}% WR (+
+                    {modelInfo.benchmark.eloGainVsMaster ?? 56.9} Elo)
+                  </span>
+                </div>
+              ) : null}
+              {typeof modelInfo.benchmark.winRateVsV4 === 'number' && (
                 <div className="rounded-xl bg-jade-950/60 border border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2">
-                  <span className="text-stone-300">vs Frozen DanZero-v3 (400g)</span>
+                  <span className="text-stone-300">Raw Net vs Frozen v4 (1,000g)</span>
                   <span className="font-mono font-bold text-cyan-300">
-                    {(modelInfo.benchmark.winRateVsV3 * 100).toFixed(1)}% WR
-                    {typeof modelInfo.benchmark.avgLevelGainVsV3 === 'number'
-                      ? ` (${modelInfo.benchmark.avgLevelGainVsV3 >= 0 ? '+' : ''}${modelInfo.benchmark.avgLevelGainVsV3.toFixed(2)} lv)`
+                    {(modelInfo.benchmark.winRateVsV4 * 100).toFixed(1)}% WR
+                    {typeof modelInfo.benchmark.avgLevelGainVsV4 === 'number'
+                      ? ` (${modelInfo.benchmark.avgLevelGainVsV4 >= 0 ? '+' : ''}${modelInfo.benchmark.avgLevelGainVsV4.toFixed(2)} lv)`
                       : ''}
                   </span>
                 </div>
               )}
               <div className="rounded-xl bg-jade-950/60 border border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2">
-                <span className="text-stone-300">Live TS Solver (PIMC &alpha;&ndash;&beta;, 100g)</span>
-                <span className="font-mono font-bold text-emerald-300">
-                  76.0% WR (+1.61 lv)
-                </span>
-              </div>
-              <div className="rounded-xl bg-jade-950/60 border border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2">
                 <span className="text-stone-300">500-Game Audit · 92 Tests</span>
                 <span className="font-mono font-bold text-amber-300">
-                  0 Blunders · 12.5ms
+                  0 Blunders · 9.3ms
                 </span>
               </div>
             </div>

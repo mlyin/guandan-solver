@@ -23,7 +23,8 @@ from guandan_env import (
     level_order_value,
 )
 
-FEATURE_DIM = 128
+FEATURE_DIM = 192
+ORACLE_DIM = 120
 
 ORDINARY_TYPES = (
     "SINGLE",
@@ -35,6 +36,7 @@ ORDINARY_TYPES = (
     "PLATE",
 )
 ORDINARY_INDEX = {t: i for i, t in enumerate(ORDINARY_TYPES)}
+SEQ_TYPES = ("STRAIGHT", "TUBE", "PLATE", "STRAIGHT_FLUSH")
 
 
 @dataclass
@@ -47,6 +49,13 @@ class HandPartition:
     strength: float
     bomb_power: float = 0.0
     max_bomb_tier: int = 0
+    ord_counts: Tuple[int, int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0, 0)
+    high_singles: int = 0
+    high_pairs: int = 0
+    tier3_bombs: int = 0
+    low_ord_groups: int = 0
+    group_sigs: Tuple[Tuple[str, int, int], ...] = ()
+    seq_card_ids: Tuple[int, ...] = ()
 
 
 @dataclass
@@ -54,6 +63,16 @@ class PassBeliefs:
     passed_single_rank: List[int]
     passed_pair_rank: List[int]
     likely_pair_2: List[bool]
+    bombs_played: List[int]
+    total_bombs_played: int
+    no_bomb_signal: List[float]
+    passed_triple_rank: List[int]
+    passed_full_house_rank: List[int]
+    passed_straight_rank: List[int]
+    last_ord_type_idx: List[int]
+    seized_lead_recent: List[bool]
+    weak_early_pass: List[bool]
+    latest_trick_number: int
 
 
 def extract_pass_beliefs(
@@ -63,35 +82,167 @@ def extract_pass_beliefs(
     passed_single = [16, 16, 16, 16]
     passed_pair = [16, 16, 16, 16]
     likely_pair_2 = [False, False, False, False]
+    bombs_played = [0, 0, 0, 0]
+    total_bombs_played = 0
+    no_bomb_signal = [0.0, 0.0, 0.0, 0.0]
+    passed_triple = [16, 16, 16, 16]
+    passed_fh = [16, 16, 16, 16]
+    passed_straight = [16, 16, 16, 16]
+    last_ord_type_idx = [-1, -1, -1, -1]
+    seized_lead_recent = [False, False, False, False]
+    weak_early_pass = [False, False, False, False]
+    latest_trick_number = 0
 
     if not history:
-        return PassBeliefs(passed_single, passed_pair, likely_pair_2)
+        return PassBeliefs(
+            passed_single,
+            passed_pair,
+            likely_pair_2,
+            bombs_played,
+            total_bombs_played,
+            no_bomb_signal,
+            passed_triple,
+            passed_fh,
+            passed_straight,
+            last_ord_type_idx,
+            seized_lead_recent,
+            weak_early_pass,
+            latest_trick_number,
+        )
+
+    latest_trick_number = history[-1].trick_number
+    recent_idx_start = max(0, len(history) - 14)
+    weak_pass_count = [0, 0, 0, 0]
 
     active_combo: Optional[Combo] = None
     active_seat: Optional[int] = None
     active_trick = -1
+    active_remaining_after = 27
 
-    for rec in history:
+    for i, rec in enumerate(history):
         if rec.trick_number != active_trick:
             active_combo = None
             active_seat = None
             active_trick = rec.trick_number
+            active_remaining_after = 27
+        is_recent = (i >= recent_idx_start) or (rec.trick_number >= latest_trick_number - 2)
+
         if rec.combo is not None:
-            active_combo = rec.combo
+            c = rec.combo
+            if c.bomb_tier > 0:
+                bombs_played[rec.seat] += 1
+                total_bombs_played += 1
+                if is_recent or hand_counts[rec.seat] <= 7:
+                    seized_lead_recent[rec.seat] = True
+            else:
+                idx = ORDINARY_INDEX.get(c.type, -1)
+                if idx >= 0:
+                    last_ord_type_idx[rec.seat] = idx
+                if is_recent:
+                    if (
+                        c.primary_rank >= 13
+                        or (len(c.cards) >= 5 and c.primary_rank >= 11)
+                        or (rec.remaining_after <= 7 and (c.primary_rank >= 12 or len(c.cards) >= 3))
+                    ):
+                        seized_lead_recent[rec.seat] = True
+            active_combo = c
             active_seat = rec.seat
+            active_remaining_after = rec.remaining_after
         elif active_combo is not None and active_seat is not None:
             yielded_to_partner = (rec.seat % 2) == (active_seat % 2)
-            if (not yielded_to_partner) and active_combo.bomb_tier == 0:
-                if active_combo.type == "SINGLE":
-                    if active_combo.primary_rank < passed_single[rec.seat]:
-                        passed_single[rec.seat] = active_combo.primary_rank
-                    if hand_counts[rec.seat] == 2 and rec.remaining_after == 2:
-                        likely_pair_2[rec.seat] = True
-                elif active_combo.type == "PAIR":
-                    if active_combo.primary_rank < passed_pair[rec.seat]:
-                        passed_pair[rec.seat] = active_combo.primary_rank
+            if not yielded_to_partner:
+                if active_combo.bomb_tier > 0:
+                    if (
+                        active_combo.bomb_tier == 1
+                        and active_combo.primary_rank <= 8
+                        and (rec.remaining_after <= 12 or active_remaining_after <= 6)
+                    ):
+                        if 0.75 > no_bomb_signal[rec.seat]:
+                            no_bomb_signal[rec.seat] = 0.75
+                    elif active_combo.bomb_tier <= 2:
+                        if 0.5 > no_bomb_signal[rec.seat]:
+                            no_bomb_signal[rec.seat] = 0.5
+                else:
+                    if active_remaining_after <= 2:
+                        if 0.875 > no_bomb_signal[rec.seat]:
+                            no_bomb_signal[rec.seat] = 0.875
+                    elif active_remaining_after <= 4:
+                        if 0.5 > no_bomb_signal[rec.seat]:
+                            no_bomb_signal[rec.seat] = 0.5
 
-    return PassBeliefs(passed_single, passed_pair, likely_pair_2)
+                    if (
+                        active_combo.primary_rank <= 11
+                        and rec.remaining_after >= 14
+                        and hand_counts[rec.seat] >= 14
+                    ):
+                        weak_pass_count[rec.seat] += 1
+
+                    if active_combo.type == "SINGLE":
+                        if active_combo.primary_rank < passed_single[rec.seat]:
+                            passed_single[rec.seat] = active_combo.primary_rank
+                        if hand_counts[rec.seat] == 2 and rec.remaining_after == 2:
+                            likely_pair_2[rec.seat] = True
+                    elif active_combo.type == "PAIR":
+                        if active_combo.primary_rank < passed_pair[rec.seat]:
+                            passed_pair[rec.seat] = active_combo.primary_rank
+                    elif active_combo.type == "TRIPLE":
+                        if active_combo.primary_rank < passed_triple[rec.seat]:
+                            passed_triple[rec.seat] = active_combo.primary_rank
+                    elif active_combo.type == "FULL_HOUSE":
+                        if active_combo.primary_rank < passed_fh[rec.seat]:
+                            passed_fh[rec.seat] = active_combo.primary_rank
+                    elif active_combo.type == "STRAIGHT":
+                        if active_combo.primary_rank < passed_straight[rec.seat]:
+                            passed_straight[rec.seat] = active_combo.primary_rank
+
+    for s in range(4):
+        weak_early_pass[s] = (
+            weak_pass_count[s] >= 1 and hand_counts[s] >= 14 and (not seized_lead_recent[s])
+        )
+
+    return PassBeliefs(
+        passed_single,
+        passed_pair,
+        likely_pair_2,
+        bombs_played,
+        total_bombs_played,
+        no_bomb_signal,
+        passed_triple,
+        passed_fh,
+        passed_straight,
+        last_ord_type_idx,
+        seized_lead_recent,
+        weak_early_pass,
+        latest_trick_number,
+    )
+
+
+def _compute_suit_sf_stats(cards: Sequence[Card], level: int) -> Tuple[int, int, int]:
+    suit_cnt = {"S": 0, "H": 0, "D": 0, "C": 0}
+    has_rank = {"S": set(), "H": set(), "D": set(), "C": set()}
+    for c in cards:
+        r = c[1]
+        if r > 14 or (c[2] == "H" and r == level):
+            continue
+        s = c[2]
+        if s in suit_cnt:
+            suit_cnt[s] += 1
+            has_rank[s].add(r)
+
+    max_suit = max(suit_cnt.values())
+    near_sf4 = 0
+    exact_sf5 = 0
+    for s in SUITS:
+        if suit_cnt[s] < 4:
+            continue
+        hr = has_rank[s]
+        for ranks, _top_r in SEQ_WIN_5:
+            present = sum(1 for r in ranks if r in hr)
+            if present == 5:
+                exact_sf5 += 1
+            elif present == 4:
+                near_sf4 += 1
+    return max_suit, near_sf4, exact_sf5
 
 
 def _group_by_rank(cards: List[Card]) -> Dict[int, List[Card]]:
@@ -109,33 +260,56 @@ def _score_partition(groups: List[Combo]) -> HandPartition:
     max_bomb_tier = 0
     control_count = 0.0
     singles_count = 0
+    ord_counts = [0, 0, 0, 0, 0, 0, 0]
+    high_singles = 0
+    high_pairs = 0
+    tier3_bombs = 0
+    low_ord_groups = 0
+    group_sigs: List[Tuple[str, int, int]] = []
+    seq_ids: List[int] = []
 
     for g in groups:
+        group_sigs.append((g.type, g.primary_rank, len(g.cards)))
+        if g.type in SEQ_TYPES:
+            for c in g.cards:
+                seq_ids.append(c[0])
         if g.bomb_tier > 0:
             bombs += 1
             bomb_power += 2.2 + g.bomb_tier * 0.65
             tier_bomb_power += 1.0 + 0.625 * (g.bomb_tier - 1)
             if g.bomb_tier > max_bomb_tier:
                 max_bomb_tier = g.bomb_tier
+            if g.bomb_tier >= 3:
+                tier3_bombs += 1
             control_count += 1.0
-        elif g.type == "SINGLE":
-            if g.primary_rank >= 14:
-                control_count += 1.0
-            elif g.primary_rank == 13:
-                control_count += 0.5
-            if g.primary_rank <= 10:
-                singles_count += 1
-        elif g.type == "PAIR":
-            if g.primary_rank >= 14:
-                control_count += 1.0
-            elif g.primary_rank == 13:
-                control_count += 0.5
-        elif g.type in ("TRIPLE", "FULL_HOUSE"):
-            if g.primary_rank >= 13:
-                control_count += 1.0
-        elif g.type in ("STRAIGHT", "TUBE", "PLATE"):
-            if g.primary_rank >= 13:
-                control_count += 0.7
+        else:
+            oi = ORDINARY_INDEX.get(g.type, -1)
+            if oi >= 0:
+                ord_counts[oi] += 1
+            if g.primary_rank <= 9:
+                low_ord_groups += 1
+            if g.type == "SINGLE":
+                if g.primary_rank >= 13:
+                    high_singles += 1
+                if g.primary_rank >= 14:
+                    control_count += 1.0
+                elif g.primary_rank == 13:
+                    control_count += 0.5
+                if g.primary_rank <= 10:
+                    singles_count += 1
+            elif g.type == "PAIR":
+                if g.primary_rank >= 13:
+                    high_pairs += 1
+                if g.primary_rank >= 14:
+                    control_count += 1.0
+                elif g.primary_rank == 13:
+                    control_count += 0.5
+            elif g.type in ("TRIPLE", "FULL_HOUSE"):
+                if g.primary_rank >= 13:
+                    control_count += 1.0
+            elif g.type in ("STRAIGHT", "TUBE", "PLATE"):
+                if g.primary_rank >= 13:
+                    control_count += 0.7
 
     score = 12.0 - turns * 1.15 + bomb_power + control_count * 0.85 - singles_count * 0.45
     strength = 1.0 / (1.0 + math.exp(-(score - 2.5) / 3.5))
@@ -148,6 +322,13 @@ def _score_partition(groups: List[Combo]) -> HandPartition:
         strength=round(strength * 10000.0) / 10000.0,
         bomb_power=tier_bomb_power,
         max_bomb_tier=max_bomb_tier,
+        ord_counts=tuple(ord_counts),  # type: ignore[arg-type]
+        high_singles=high_singles,
+        high_pairs=high_pairs,
+        tier3_bombs=tier3_bombs,
+        low_ord_groups=low_ord_groups,
+        group_sigs=tuple(group_sigs),
+        seq_card_ids=tuple(seq_ids),
     )
 
 
@@ -540,13 +721,15 @@ def extract_state_action_features(
 
     # Block E (56..73)
     before = before_partition if before_partition is not None else partition_hand(hand, level)
+    action_ord_idx = -1
     if action is None:
         f[56] = 1.0
         after = before
+        rem_hand = hand
     else:
-        a_idx = ORDINARY_INDEX.get(action.type, -1)
-        if a_idx >= 0:
-            f[57 + a_idx] = 1.0
+        action_ord_idx = ORDINARY_INDEX.get(action.type, -1)
+        if action_ord_idx >= 0:
+            f[57 + action_ord_idx] = 1.0
         f[64] = 1.0 if action.bomb_tier > 0 else 0.0
         f[65] = action.bomb_tier / 9.0
         f[66] = action.primary_rank / 16.0
@@ -696,6 +879,125 @@ def extract_state_action_features(
     f[126] = 1.0 if beliefs.likely_pair_2[l_opp] else 0.0
     f[127] = 1.0 if beliefs.likely_pair_2[p_seat] else 0.0
 
+    # Block J (128..191): DanZero-v5 Combo Inventory, Suit/SF Synergy, Full History & 2v2 Race
+    f[128] = before.ord_counts[0] / 8.0
+    f[129] = before.ord_counts[1] / 6.0
+    f[130] = before.ord_counts[2] / 4.0
+    f[131] = before.ord_counts[3] / 4.0
+    f[132] = before.ord_counts[4] / 3.0
+    f[133] = before.ord_counts[5] / 3.0
+    f[134] = before.ord_counts[6] / 3.0
+
+    f[135] = after.ord_counts[0] / 8.0
+    f[136] = after.ord_counts[1] / 6.0
+    f[137] = after.ord_counts[2] / 4.0
+    f[138] = after.ord_counts[3] / 4.0
+    f[139] = after.ord_counts[4] / 3.0
+    f[140] = after.ord_counts[5] / 3.0
+    f[141] = after.ord_counts[6] / 3.0
+
+    f[142] = before.high_singles / 6.0
+    f[143] = after.high_singles / 6.0
+    f[144] = before.high_pairs / 4.0
+    f[145] = after.high_pairs / 4.0
+    f[146] = before.tier3_bombs / 3.0
+    f[147] = after.tier3_bombs / 3.0
+
+    b_max_suit, b_near_sf4, b_exact_sf5 = _compute_suit_sf_stats(hand, level)
+    if is_pass:
+        a_near_sf4 = b_near_sf4
+    else:
+        _, a_near_sf4, _ = _compute_suit_sf_stats(rem_hand, level)
+
+    f[148] = b_max_suit / 10.0
+    f[149] = min(b_near_sf4, 6) / 3.0
+    f[150] = min(a_near_sf4, 6) / 3.0
+    f[151] = (
+        1.0
+        if ((not is_pass) and action.bomb_tier == 0 and a_near_sf4 < b_near_sf4 and (wilds_in_hand > 0 or my_cnt >= 10))
+        else 0.0
+    )
+    f[152] = min(b_exact_sf5, 4) / 2.0
+
+    exact_group_match = False
+    seq_cards_broken = 0
+    if not is_pass:
+        act_sig = (action.type, action.primary_rank, len(action.cards))
+        exact_group_match = act_sig in before.group_sigs
+        if (not exact_group_match) and action.bomb_tier == 0 and before.seq_card_ids:
+            seq_set = set(before.seq_card_ids)
+            seq_cards_broken = sum(1 for c in action.cards if c[0] in seq_set)
+    f[153] = min(seq_cards_broken, 5) / 5.0
+    f[154] = 1.0 if exact_group_match else 0.0
+    f[155] = after.low_ord_groups / 8.0
+
+    f[156] = min(beliefs.bombs_played[r_opp], 3) / 3.0
+    f[157] = min(beliefs.bombs_played[l_opp], 3) / 3.0
+    f[158] = min(beliefs.bombs_played[p_seat], 3) / 3.0
+    f[159] = min(beliefs.total_bombs_played, 6) / 6.0
+    f[160] = beliefs.no_bomb_signal[r_opp]
+    f[161] = beliefs.no_bomb_signal[l_opp]
+    f[162] = beliefs.no_bomb_signal[p_seat]
+    f[163] = beliefs.passed_triple_rank[r_opp] / 16.0
+    f[164] = beliefs.passed_full_house_rank[r_opp] / 16.0
+    f[165] = beliefs.passed_straight_rank[r_opp] / 16.0
+    f[166] = beliefs.passed_triple_rank[l_opp] / 16.0
+    f[167] = beliefs.passed_full_house_rank[l_opp] / 16.0
+    f[168] = beliefs.passed_straight_rank[l_opp] / 16.0
+
+    p_last_type = beliefs.last_ord_type_idx[p_seat]
+    if 0 <= p_last_type < 7:
+        f[169 + p_last_type] = 1.0
+    f[176] = (
+        1.0
+        if (
+            (not is_pass)
+            and is_leading
+            and action.bomb_tier == 0
+            and p_last_type >= 0
+            and action_ord_idx == p_last_type
+            and 0 < p_cnt <= 8
+            and action.primary_rank <= 10
+        )
+        else 0.0
+    )
+    f[177] = 1.0 if (0 < p_cnt <= 7 and beliefs.seized_lead_recent[p_seat]) else 0.0
+    f[178] = 1.0 if beliefs.weak_early_pass[p_seat] else 0.0
+    r_last_type = beliefs.last_ord_type_idx[r_opp]
+    f[179] = (
+        1.0
+        if (
+            (not is_pass)
+            and is_leading
+            and action.bomb_tier == 0
+            and r_last_type >= 0
+            and action_ord_idx == r_last_type
+            and action.primary_rank <= 11
+            and 0 < r_cnt <= 10
+        )
+        else 0.0
+    )
+
+    f[180] = 1.0 if (last_by_p and p_cnt == 0) else 0.0
+    f[181] = max(0, 108 - len(played_cards) - my_cnt) / 81.0
+    f[182] = min(beliefs.latest_trick_number, 25) / 25.0
+    f[183] = 1.0 if (len(finish_order) >= 1 and finish_order[0] == p_seat) else 0.0
+    f[184] = 1.0 if (len(finish_order) >= 1 and (finish_order[0] % 2) != (seat % 2)) else 0.0
+    rel_turns = ((min_opp / 3.0) - after.turns) / 8.0
+    f[185] = 1.5 if rel_turns > 1.5 else (-1.5 if rel_turns < -1.5 else rel_turns)
+    f[186] = (min_opp - p_cnt) / 27.0 if p_cnt > 0 else 0.5
+    max_opp_cnt = r_cnt if r_cnt > l_cnt else l_cnt
+    f[187] = 1.0 if ((not is_pass) and f[73] > 0.5 and (max_opp_cnt < 4 or unseen_four_threats == 0)) else 0.0
+    f[188] = 1.0 if (0 < l_cnt <= 3 and (p_cnt == 0 or p_cnt >= 6)) else 0.0
+    f[189] = (
+        1.0
+        if ((not is_pass) and (not is_leading) and last_by_l and action.bomb_tier == 0 and r_cnt > 0 and r_cnt == len(action.cards))
+        else 0.0
+    )
+    ctrl_ratio = after.control_count / (after.turns if after.turns > 1 else 1.0)
+    f[190] = (2.0 if ctrl_ratio > 2.0 else ctrl_ratio) / 2.0
+    f[191] = 1.0 if ((not is_pass) and action.bomb_tier == 0 and len(action.cards) >= 2 and after.turns < before.turns) else 0.0
+
     return f
 
 
@@ -818,8 +1120,58 @@ def extract_batch_features(
     base[126] = 1.0 if beliefs.likely_pair_2[l_opp] else 0.0
     base[127] = 1.0 if beliefs.likely_pair_2[p_seat] else 0.0
 
+    # State-invariant parts of Block J (128..134, 142, 144, 146, 148..149, 152, 156..175, 177..178, 180..184, 186, 188)
+    base[128] = before.ord_counts[0] / 8.0
+    base[129] = before.ord_counts[1] / 6.0
+    base[130] = before.ord_counts[2] / 4.0
+    base[131] = before.ord_counts[3] / 4.0
+    base[132] = before.ord_counts[4] / 3.0
+    base[133] = before.ord_counts[5] / 3.0
+    base[134] = before.ord_counts[6] / 3.0
+    base[142] = before.high_singles / 6.0
+    base[144] = before.high_pairs / 4.0
+    base[146] = before.tier3_bombs / 3.0
+
+    b_max_suit, b_near_sf4, b_exact_sf5 = _compute_suit_sf_stats(hand, level)
+    base[148] = b_max_suit / 10.0
+    base[149] = min(b_near_sf4, 6) / 3.0
+    base[152] = min(b_exact_sf5, 4) / 2.0
+
+    base[156] = min(beliefs.bombs_played[r_opp], 3) / 3.0
+    base[157] = min(beliefs.bombs_played[l_opp], 3) / 3.0
+    base[158] = min(beliefs.bombs_played[p_seat], 3) / 3.0
+    base[159] = min(beliefs.total_bombs_played, 6) / 6.0
+    base[160] = beliefs.no_bomb_signal[r_opp]
+    base[161] = beliefs.no_bomb_signal[l_opp]
+    base[162] = beliefs.no_bomb_signal[p_seat]
+    base[163] = beliefs.passed_triple_rank[r_opp] / 16.0
+    base[164] = beliefs.passed_full_house_rank[r_opp] / 16.0
+    base[165] = beliefs.passed_straight_rank[r_opp] / 16.0
+    base[166] = beliefs.passed_triple_rank[l_opp] / 16.0
+    base[167] = beliefs.passed_full_house_rank[l_opp] / 16.0
+    base[168] = beliefs.passed_straight_rank[l_opp] / 16.0
+
+    p_last_type = beliefs.last_ord_type_idx[p_seat]
+    r_last_type = beliefs.last_ord_type_idx[r_opp]
+    if 0 <= p_last_type < 7:
+        base[169 + p_last_type] = 1.0
+    base[177] = 1.0 if (0 < p_cnt <= 7 and beliefs.seized_lead_recent[p_seat]) else 0.0
+    base[178] = 1.0 if beliefs.weak_early_pass[p_seat] else 0.0
+    base[180] = 1.0 if (last_by_p and p_cnt == 0) else 0.0
+    base[181] = max(0, 108 - len(played_cards) - my_cnt) / 81.0
+    base[182] = min(beliefs.latest_trick_number, 25) / 25.0
+    base[183] = 1.0 if (len(finish_order) >= 1 and finish_order[0] == p_seat) else 0.0
+    base[184] = 1.0 if (len(finish_order) >= 1 and (finish_order[0] % 2) != (seat % 2)) else 0.0
+    base[186] = (min_opp - p_cnt) / 27.0 if p_cnt > 0 else 0.5
+    base[188] = 1.0 if (0 < l_cnt <= 3 and (p_cnt == 0 or p_cnt >= 6)) else 0.0
+
     # Broadcast state-invariant features
     out[:] = base
+
+    before_sig_set = set(before.group_sigs)
+    before_seq_set = set(before.seq_card_ids)
+    max_opp_cnt = r_cnt if r_cnt > l_cnt else l_cnt
+    no_unseen_bomb_threat = max_opp_cnt < 4 or unseen_four_threats == 0
 
     # Precompute higher-unseen lookup for SINGLE/PAIR is_top checks
     higher_unseen_sum = [0] * 17
@@ -841,11 +1193,13 @@ def extract_batch_features(
 
     for row_i, action in enumerate(actions):
         f = out[row_i]
+        a_idx = -1
         if action is None:
             f[56] = 1.0
             after = before
             is_pass = True
             empties_bool = False
+            a_near_sf4 = b_near_sf4
         else:
             is_pass = False
             a_idx = ORDINARY_INDEX.get(action.type, -1)
@@ -898,9 +1252,14 @@ def extract_batch_features(
 
             if empties_bool:
                 after = empty_part
+                a_near_sf4 = 0
             else:
                 rem_hand = [c for c in hand if c[0] not in used_ids]
                 after = partition_hand(rem_hand, level)
+                if b_near_sf4 > 0 or b_exact_sf5 > 0:
+                    _, a_near_sf4, _ = _compute_suit_sf_stats(rem_hand, level)
+                else:
+                    a_near_sf4 = 0
 
         # Block F (after & deltas)
         f[75] = after.turns / 15.0
@@ -986,4 +1345,123 @@ def extract_batch_features(
         f[113] = after.bomb_power / 8.0
         f[115] = after.max_bomb_tier / 9.0
 
+        # Block J action-dependent
+        f[135] = after.ord_counts[0] / 8.0
+        f[136] = after.ord_counts[1] / 6.0
+        f[137] = after.ord_counts[2] / 4.0
+        f[138] = after.ord_counts[3] / 4.0
+        f[139] = after.ord_counts[4] / 3.0
+        f[140] = after.ord_counts[5] / 3.0
+        f[141] = after.ord_counts[6] / 3.0
+        f[143] = after.high_singles / 6.0
+        f[145] = after.high_pairs / 4.0
+        f[147] = after.tier3_bombs / 3.0
+        f[150] = min(a_near_sf4, 6) / 3.0
+        f[155] = after.low_ord_groups / 8.0
+
+        rel_turns = ((min_opp / 3.0) - after.turns) / 8.0
+        f[185] = 1.5 if rel_turns > 1.5 else (-1.5 if rel_turns < -1.5 else rel_turns)
+        ctrl_ratio = after.control_count / (after.turns if after.turns > 1 else 1.0)
+        f[190] = (2.0 if ctrl_ratio > 2.0 else ctrl_ratio) / 2.0
+
+        if not is_pass:
+            bt = action.bomb_tier
+            pr = action.primary_rank
+            a_len = len(action.cards)
+            if bt == 0 and a_near_sf4 < b_near_sf4 and (wilds_in_hand > 0 or my_cnt >= 10):
+                f[151] = 1.0
+            exact_match = (action.type, pr, a_len) in before_sig_set
+            if exact_match:
+                f[154] = 1.0
+            elif bt == 0 and before_seq_set:
+                scb = sum(1 for c in action.cards if c[0] in before_seq_set)
+                if scb > 0:
+                    f[153] = min(scb, 5) / 5.0
+            if is_leading and bt == 0:
+                if p_last_type >= 0 and a_idx == p_last_type and 0 < p_cnt <= 8 and pr <= 10:
+                    f[176] = 1.0
+                if r_last_type >= 0 and a_idx == r_last_type and pr <= 11 and 0 < r_cnt <= 10:
+                    f[179] = 1.0
+            if f[73] > 0.5 and no_unseen_bomb_threat:
+                f[187] = 1.0
+            if (not is_leading) and last_by_l and bt == 0 and r_cnt > 0 and r_cnt == a_len:
+                f[189] = 1.0
+            if bt == 0 and a_len >= 2 and after.turns < before.turns:
+                f[191] = 1.0
+
     return out
+
+
+def extract_oracle_state_features(
+    eval_seat: int,
+    hands: Sequence[List[Card]],
+    level: int,
+    current_turn: int,
+    last_combo: Optional[Combo],
+    last_combo_seat: Optional[int],
+    played_cards_len: int,
+    finish_order: Sequence[int],
+    partitions: Optional[Sequence[HandPartition]] = None,
+) -> np.ndarray:
+    """
+    120D Perfect-Information Oracle State encoding (ALL 4 HANDS VISIBLE) used EXCLUSIVELY
+    for Centralized Training (CTDE / PerfectDou) of V_oracle(s_full) from `eval_seat`'s team perspective.
+    Never used at test/inference time!
+    """
+    o = np.zeros(ORACLE_DIM, dtype=np.float32)
+    rel_seats = (eval_seat, (eval_seat + 1) % 4, (eval_seat + 2) % 4, (eval_seat + 3) % 4)
+    eval_team = eval_seat % 2
+
+    # 4 seats x 24 dims = 96 dims (0..95)
+    for k, s in enumerate(rel_seats):
+        base = k * 24
+        h = hands[s]
+        h_len = len(h)
+        if h_len > 0:
+            wilds = 0
+            for c in h:
+                lv = level_order_value(c[1], level)
+                o[base + (lv - 2)] += 0.125
+                if c[2] == "H" and c[1] == level:
+                    wilds += 1
+            p = partitions[s] if (partitions is not None and partitions[s] is not None) else partition_hand(h, level)
+            o[base + 15] = h_len / 27.0
+            o[base + 16] = 0.0
+            o[base + 17] = wilds / 2.0
+            o[base + 18] = p.turns / 15.0
+            o[base + 19] = p.bombs / 4.0
+            o[base + 20] = p.bomb_power / 8.0
+            o[base + 21] = p.max_bomb_tier / 9.0
+            o[base + 22] = p.control_count / 8.0
+            o[base + 23] = p.strength
+        else:
+            o[base + 16] = 1.0  # seat finished!
+            o[base + 23] = 1.0
+
+    # Global trick & race context: 24 dims (96..119)
+    rel_turn = (current_turn - eval_seat) % 4
+    o[96 + rel_turn] = 1.0
+
+    if last_combo is None or last_combo_seat is None:
+        o[100] = 1.0  # fresh lead
+    else:
+        rel_last = (last_combo_seat - eval_seat) % 4
+        o[101 + rel_last] = 1.0
+        ti = ORDINARY_INDEX.get(last_combo.type, -1)
+        if ti >= 0:
+            o[105 + ti] = 1.0
+        o[112] = 1.0 if last_combo.bomb_tier > 0 else 0.0
+        o[113] = last_combo.bomb_tier / 9.0
+        o[114] = last_combo.primary_rank / 16.0
+
+    o[115] = (level - 2) / 12.0
+    o[116] = played_cards_len / 108.0
+    if len(finish_order) >= 1:
+        if (finish_order[0] % 2) == eval_team:
+            o[117] = 1.0
+        else:
+            o[118] = 1.0
+    if len(finish_order) >= 2:
+        o[119] = 1.0 if (finish_order[1] % 2) == eval_team else -1.0
+
+    return o
