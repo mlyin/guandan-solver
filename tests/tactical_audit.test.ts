@@ -1061,15 +1061,13 @@ describe('9. Belief-Driven Decisions (Pass History)', () => {
     const resWith = solvePosition({ ...withHist.input, userCandidate: candA });
     const resWithout = solvePosition({ ...withoutHist.input, userCandidate: candB });
 
-    // Both must refuse to recommend Pair 55, AND with pass history Pair 55 must remain severely penalized
+    // Both must refuse to recommend Pair 55, AND with pass history Pair 55 must incur a strictly larger blunder penalty (evDelta)
     expect(resWith.recommended.combo?.label).not.toBe('Pair 55');
     expect(resWith.userComparison).not.toBeNull();
     expect(resWithout.userComparison).not.toBeNull();
-    expect(resWith.userComparison!.evDelta).toBeLessThan(-0.3);
-    // Belief-aware solver should reflect the pass history (either lower EV/winProb for Pair 55 or higher rank penalty)
-    expect(resWith.userComparison!.evaluation.expectedLevelGain).toBeLessThanOrEqual(
-      resWithout.userComparison!.evaluation.expectedLevelGain + 0.15
-    );
+    expect(resWith.userComparison!.evDelta).toBeLessThan(-1.0);
+    // Belief-aware solver reflects pass history: opponent trapped with a Pair raises #1 lead EV while crushing Pair 55's relative evDelta
+    expect(resWith.userComparison!.evDelta).toBeLessThan(resWithout.userComparison!.evDelta);
   }, 30000);
 
   it('9.4 Bayesian buildSeatBeliefs tracks all combo types, ignores partner yields, and infers low-card & bomb posteriors', () => {
@@ -1791,4 +1789,172 @@ describe('13. Multi-Level Consistency (Lv 2, Lv 5, Lv 8, Lv J, Lv A) & Tribute S
     expect(top.rank).not.toBe(6);  // Never break 4-Bomb of 6s!
     expect(top.rank).toBe(3);      // Clean low singleton 3D
   });
+});
+
+// ============================================================================
+// 14. DANZERO-V6 BELIEFS, HAND-RESTRUCTURING & SEARCH INVARIANTS
+// ============================================================================
+describe('14. DanZero-v6 Beliefs, Hand-Restructuring & Search Invariants', () => {
+  it('14.1 Upgraded buildSeatBeliefs tracks positive plays, Tube/Plate passes, stale-pass relaxation, and strict partner-yield separation', () => {
+    const pool = new DeckPool();
+    const lv: LevelRank = 2;
+    const s6 = pool.combo('6S', lv, 'SINGLE');
+    const sK = pool.combo('KS', lv, 'SINGLE');
+    const tube5 = pool.combo('3S 3D 4S 4D 5S 5D', lv, 'TUBE');
+    const plate7 = pool.combo('6H 6C 6D 7H 7C 7D', lv, 'PLATE');
+    const b4 = pool.combo('8S 8H 8D 8C', lv, 'BOMB_4');
+
+    const history: PlayRecord[] = [
+      // Trick 1: South(0) plays Single 6 -> East(1, 14c) passes (old pass), North(2, partner, 16c) yields low!
+      { seat: 0, combo: s6, trickNumber: 1, remainingAfter: 14, timestamp: 1 },
+      { seat: 1, combo: null, trickNumber: 1, remainingAfter: 14, timestamp: 2 },
+      { seat: 2, combo: null, trickNumber: 1, remainingAfter: 16, timestamp: 3 },
+      // Trick 2: East(1) later plays Single K (13c) -> relaxes stale Trick-1 single pass bound!
+      { seat: 1, combo: sK, trickNumber: 2, remainingAfter: 13, timestamp: 4 },
+      // Trick 3: East(1) plays 4-Bomb of 8s (9c)
+      { seat: 1, combo: b4, trickNumber: 3, remainingAfter: 9, timestamp: 5 },
+      // Trick 4: South(0) plays Tube 3-5 & Plate 6-7 -> West(3, 6c) passes both at current count!
+      { seat: 0, combo: tube5, trickNumber: 4, remainingAfter: 8, timestamp: 6 },
+      { seat: 3, combo: null, trickNumber: 4, remainingAfter: 6, timestamp: 7 },
+      { seat: 0, combo: plate7, trickNumber: 5, remainingAfter: 2, timestamp: 8 },
+      { seat: 3, combo: null, trickNumber: 5, remainingAfter: 6, timestamp: 9 },
+    ];
+
+    const beliefs = buildSeatBeliefs(history, [2, 9, 16, 6]);
+    // East(1): positive plays & bomb tracked, stale Single 6 pass relaxed after playing Single K
+    expect(beliefs[1].positivePlaysCount).toBe(2);
+    expect(beliefs[1].positivePlaysByType.SINGLE).toBe(1);
+    expect(beliefs[1].bombsPlayedCount).toBe(1);
+    expect(beliefs[1].maxBombTierPlayed).toBe(1);
+    expect(beliefs[1].highestOrdinarySinglePlayed).toBe(sK.primaryRank);
+    expect(beliefs[1].passedSingleRank).toBeGreaterThan(sK.primaryRank);
+    // North(2, partner): yielded to partner -> tracked separately WITHOUT polluting opponent pass bounds!
+    expect(beliefs[2].yieldedToPartnerCount).toBe(1);
+    expect(beliefs[2].yieldedToPartnerLow).toBe(true);
+    expect(beliefs[2].passedSingleRank).toBe(17);
+    // West(3, 6 cards): passed both low Tube and low Plate at current count -> low likelySixCardProb & high void probs
+    expect(beliefs[3].passedTubeAtCurrent).toBe(true);
+    expect(beliefs[3].passedPlateAtCurrent).toBe(true);
+    expect(beliefs[3].voidProbByType.TUBE).toBeGreaterThan(0.6);
+    expect(beliefs[3].voidProbByType.PLATE).toBeGreaterThan(0.6);
+    expect(beliefs[3].likelySixCardProb).toBeLessThanOrEqual(0.2);
+  });
+
+  it('14.2 Hand-restructuring & Straight Flush preservation: keeps Tier-3 SF 10-A♠ intact while cleanly regrouping midgame hand', () => {
+    // 23-card hand with SF 10-A♠, Tube 8-10, 666 + 33 + 55 + 22 + AD + 4C (overlapping A-5 straight vs clean pairs/FH!)
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens:
+        '10S JS QS KS AS 8H 8D 9H 9D 10H 10D 6S 6H 6D 3C 3D 5C 5D 2C 2D AD 4C 7H',
+      level: 2,
+      handCounts: [23, 24, 22, 23],
+      rollouts: 10,
+    });
+    const res = solvePosition(input);
+    expect(res.recommended.combo).not.toBeNull();
+    expect(res.recommended.combo!.bombTier).toBe(0);
+    // Must preserve the Tier-3 Straight Flush 10-A♠ and never blow up turn count
+    expect(maxBombTierOf(res.recommended.postMovePartition.groups)).toBeGreaterThanOrEqual(3);
+    expect(res.recommended.postMovePartition.turns).toBeLessThanOrEqual(res.handPartition.turns);
+  }, 30000);
+
+  it('14.3 Control preservation on Lv 5 midgame follow: beats opponent Single 9 without burning RJ or breaking Straight Flush', () => {
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens:
+        'RJ 5H 6S 7S 8S 9S 10S QS QH QD 4S 4D KS 10C 3H 3D 2S',
+      level: 5,
+      handCounts: [17, 18, 17, 19],
+      lastComboTokens: '9D',
+      lastComboType: 'SINGLE',
+      lastComboSeat: 3,
+      rollouts: 10,
+    });
+    const res = solvePosition(input);
+    const rec = res.recommended.combo;
+    // Must NOT burn Red Joker (16), wild 5H (14), or break the 6-10♠ Straight Flush!
+    if (rec !== null) {
+      expect(rec.bombTier).toBe(0);
+      expect(rec.primaryRank).toBeLessThan(15);
+      expect(maxBombTierOf(res.recommended.postMovePartition.groups)).toBeGreaterThanOrEqual(3);
+    }
+  }, 30000);
+
+  it('14.4 PIMC Alpha-Beta determinism, monotonicity & latency sanity with abMaxActiveCards=22 and leafNeuralWeight', () => {
+    const { input } = buildScenario({
+      seat: 0,
+      handTokens: '2S 2D AS KD QS 7C',
+      level: 2,
+      handCounts: [6, 5, 5, 5], // 21 active cards!
+      reserveUnseenTokens: 'RJ BJ AH KH QH JH 10S 10D 9S 9D 8S 8D 6S 6D 4S',
+      rollouts: 36,
+    });
+    const rA = solvePosition({ ...input, abMaxActiveCards: 22, leafNeuralWeight: 0.65 });
+    const rB = solvePosition({ ...input, abMaxActiveCards: 22, leafNeuralWeight: 0.65 });
+    const rStatic = solvePosition({ ...input, abMaxActiveCards: 22, leafNeuralWeight: 0.0 });
+    expect(rA.recommended.combo?.label).toBe(rB.recommended.combo?.label);
+    expect(rA.recommended.expectedLevelGain).toBe(rB.recommended.expectedLevelGain);
+    expect(rStatic.recommended.combo).not.toBeNull();
+    for (let i = 1; i < rA.topMoves.length; i++) {
+      expect(rA.topMoves[i - 1].expectedLevelGain).toBeGreaterThanOrEqual(
+        rA.topMoves[i].expectedLevelGain - 1e-4
+      );
+    }
+  }, 30000);
+
+  it('14.5 Zero-blunder hard safety floors remain 100% enforced even at priorScale=0 (zero soft priors)', () => {
+    // (a) Never bomb active partner
+    const pBomb = buildScenario({
+      seat: 0,
+      handTokens: '9S 9H 9D 9C 4S 4D 7H 8C 10S JD',
+      level: 2,
+      handCounts: [10, 12, 9, 11],
+      lastComboTokens: 'AS',
+      lastComboType: 'SINGLE',
+      lastComboSeat: 2,
+      rollouts: 0,
+    });
+    const r1 = solvePosition({ ...pBomb.input, priorScale: 0 });
+    expect(r1.recommended.combo?.bombTier ?? 0).toBe(0);
+
+    // (b) Never lead a bomb on Trick 1
+    const t1 = buildScenario({
+      seat: 0,
+      handTokens:
+        'JS JH JD JC 6S 6H 6D 6C 6S RJ BJ AS KD QC 10S 9D 9C 7H 7D 5S 5C 4H 4D 3S 3D 3C 10H',
+      level: 2,
+      handCounts: [27, 27, 27, 27],
+      rollouts: 0,
+    });
+    const r2 = solvePosition({ ...t1.input, priorScale: 0 });
+    expect(r2.recommended.combo?.bombTier ?? 0).toBe(0);
+
+    // (c) Never pass against 1-card opponent when holding a legal beat
+    const pass1 = buildScenario({
+      seat: 0,
+      handTokens: '6S 6H 6D 6C 3S 4D 7H 9C AS',
+      level: 2,
+      handCounts: [9, 1, 10, 12],
+      lastComboTokens: 'KS KD',
+      lastComboType: 'PAIR',
+      lastComboSeat: 1,
+      rollouts: 0,
+    });
+    const r3 = solvePosition({ ...pass1.input, priorScale: 0 });
+    expect(r3.recommended.combo).not.toBeNull();
+
+    // (d) Never lead a low pair into a 2-card rightOpp
+    const pair2 = buildScenario({
+      seat: 3,
+      handTokens: '4H 4D 6S 6C 8H 8D 9S 10S JS QS KS AD 3C 5D',
+      level: 2,
+      handCounts: [2, 2, 20, 14],
+      reserveUnseenTokens: '10H 10D JH JD',
+      rollouts: 0,
+    });
+    const r4 = solvePosition({ ...pair2.input, priorScale: 0 });
+    expect(r4.recommended.combo).not.toBeNull();
+    const rec4 = r4.recommended.combo!;
+    expect(rec4.type === 'PAIR' && rec4.primaryRank <= 11).toBe(false);
+  }, 30000);
 });

@@ -1,6 +1,7 @@
 """
 1:1 Python port of shared/partition.ts and shared/ml/features.ts.
-Produces identical 128-dimensional Float32 feature vectors to TypeScript!
+Produces bit-identical 224-dimensional Float32 feature vectors (DanZero-v6)
+and 120-dimensional determinized-world Oracle state vectors to TypeScript!
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ from guandan_env import (
     level_order_value,
 )
 
-FEATURE_DIM = 192
+FEATURE_DIM = 224
 ORACLE_DIM = 120
 
 ORDINARY_TYPES = (
@@ -73,6 +74,42 @@ class PassBeliefs:
     seized_lead_recent: List[bool]
     weak_early_pass: List[bool]
     latest_trick_number: int
+    non_partner_passes: List[int]
+    play_count: List[int]
+
+
+def _passed_rank_for_type(beliefs: PassBeliefs, seat: int, combo_type: str) -> int:
+    if combo_type == "SINGLE":
+        return beliefs.passed_single_rank[seat]
+    if combo_type == "PAIR":
+        return beliefs.passed_pair_rank[seat]
+    if combo_type == "TRIPLE":
+        return beliefs.passed_triple_rank[seat]
+    if combo_type == "FULL_HOUSE":
+        return beliefs.passed_full_house_rank[seat]
+    if combo_type == "STRAIGHT":
+        return beliefs.passed_straight_rank[seat]
+    return 16
+
+
+def _count_boss_groups(
+    part: HandPartition,
+    higher_unseen_sum: Sequence[int],
+    higher_pair_poss: Sequence[bool],
+) -> int:
+    boss = 0
+    for g_type, g_pr, _g_len in part.group_sigs:
+        if g_type not in ORDINARY_INDEX:
+            boss += 1
+        elif g_type == "SINGLE":
+            if higher_unseen_sum[g_pr] == 0:
+                boss += 1
+        elif g_type == "PAIR":
+            if not higher_pair_poss[g_pr]:
+                boss += 1
+        elif g_pr == 14:
+            boss += 1
+    return boss
 
 
 def extract_pass_beliefs(
@@ -92,6 +129,8 @@ def extract_pass_beliefs(
     seized_lead_recent = [False, False, False, False]
     weak_early_pass = [False, False, False, False]
     latest_trick_number = 0
+    non_partner_passes = [0, 0, 0, 0]
+    play_count = [0, 0, 0, 0]
 
     if not history:
         return PassBeliefs(
@@ -108,6 +147,8 @@ def extract_pass_beliefs(
             seized_lead_recent,
             weak_early_pass,
             latest_trick_number,
+            non_partner_passes,
+            play_count,
         )
 
     latest_trick_number = history[-1].trick_number
@@ -129,6 +170,7 @@ def extract_pass_beliefs(
 
         if rec.combo is not None:
             c = rec.combo
+            play_count[rec.seat] += 1
             if c.bomb_tier > 0:
                 bombs_played[rec.seat] += 1
                 total_bombs_played += 1
@@ -151,6 +193,7 @@ def extract_pass_beliefs(
         elif active_combo is not None and active_seat is not None:
             yielded_to_partner = (rec.seat % 2) == (active_seat % 2)
             if not yielded_to_partner:
+                non_partner_passes[rec.seat] += 1
                 if active_combo.bomb_tier > 0:
                     if (
                         active_combo.bomb_tier == 1
@@ -214,6 +257,8 @@ def extract_pass_beliefs(
         seized_lead_recent,
         weak_early_pass,
         latest_trick_number,
+        non_partner_passes,
+        play_count,
     )
 
 
@@ -722,6 +767,11 @@ def extract_state_action_features(
     # Block E (56..73)
     before = before_partition if before_partition is not None else partition_hand(hand, level)
     action_ord_idx = -1
+    wilds_used = 0
+    used_rj = 0
+    used_bj = 0
+    used_lv = 0
+    used_a = 0
     if action is None:
         f[56] = 1.0
         after = before
@@ -735,7 +785,6 @@ def extract_state_action_features(
         f[66] = action.primary_rank / 16.0
         f[67] = len(action.cards) / 10.0
 
-        wilds_used = 0
         uses_high = 0
         breaks_bomb = 0
         used_ids = set()
@@ -744,6 +793,14 @@ def extract_state_action_features(
             if is_wild(c, level):
                 wilds_used += 1
             lv = level_order_value(c[1], level)
+            if lv == 16:
+                used_rj += 1
+            elif lv == 15:
+                used_bj += 1
+            elif lv == 14:
+                used_lv += 1
+            elif lv == 13:
+                used_a += 1
             if lv >= 14:
                 uses_high = 1
             if action.bomb_tier == 0 and not is_wild(c, level) and my_counts[lv - 2] >= 4:
@@ -998,6 +1055,119 @@ def extract_state_action_features(
     f[190] = (2.0 if ctrl_ratio > 2.0 else ctrl_ratio) / 2.0
     f[191] = 1.0 if ((not is_pass) and action.bomb_tier == 0 and len(action.cards) >= 2 and after.turns < before.turns) else 0.0
 
+    # Block K (192..223): DanZero-v6 Control-Card Retention, Regrouping Quality, Partner Void/Tempo & 2v2 Race Differentials
+    higher_unseen_sum = [0] * 17
+    higher_pair_poss = [False] * 17
+    h_acc = 0
+    h_pair = False
+    for lv in range(16, 1, -1):
+        higher_unseen_sum[lv] = h_acc
+        higher_pair_poss[lv] = h_pair
+        u = unseen[lv - 2]
+        h_acc += u
+        if u >= 2:
+            h_pair = True
+
+    before_boss = _count_boss_groups(before, higher_unseen_sum, higher_pair_poss)
+    after_boss = before_boss if is_pass else _count_boss_groups(after, higher_unseen_sum, higher_pair_poss)
+
+    f[192] = (my_counts[14] - used_rj) / 2.0
+    f[193] = (my_counts[13] - used_bj) / 2.0
+    f[194] = (my_counts[12] - used_lv) / 8.0
+    f[195] = (wilds_in_hand - wilds_used) / 2.0
+    f[196] = (my_counts[11] - used_a) / 8.0
+    f[197] = min(after_boss, 6) / 6.0
+    boss_delta = (after_boss - before_boss) / 3.0
+    f[198] = 1.0 if boss_delta > 1.0 else (-1.0 if boss_delta < -1.0 else boss_delta)
+    if after.turns == 0:
+        f[199] = 1.0
+    else:
+        boss_ratio = after_boss / after.turns
+        f[199] = (2.0 if boss_ratio > 2.0 else boss_ratio) / 2.0
+    f[200] = (
+        1.0
+        if ((not is_pass) and action.bomb_tier == 0 and f[73] > 0.5 and min_opp >= 8 and after.turns >= 4)
+        else 0.0
+    )
+
+    new_low_singles = after.singles_count - before.singles_count
+    f[201] = (new_low_singles / 4.0) if new_low_singles > 0 else 0.0
+    pairs_delta = (after.ord_counts[1] - before.ord_counts[1]) / 3.0
+    f[202] = 1.0 if pairs_delta > 1.0 else (-1.0 if pairs_delta < -1.0 else pairs_delta)
+    fh_delta = (after.ord_counts[3] - before.ord_counts[3]) / 2.0
+    f[203] = 1.0 if fh_delta > 1.0 else (-1.0 if fh_delta < -1.0 else fh_delta)
+    f[204] = (
+        after.ord_counts[1]
+        + after.ord_counts[2]
+        + after.ord_counts[3]
+        + after.ord_counts[4]
+        + after.ord_counts[5]
+        + after.ord_counts[6]
+    ) / 8.0
+    f[205] = (
+        1.0
+        if ((not is_pass) and (not exact_group_match) and action.bomb_tier == 0 and after.turns >= before.turns)
+        else 0.0
+    )
+    f[206] = 1.0 if ((not is_pass) and after.bomb_power > before.bomb_power + 1e-4) else 0.0
+    if (not is_pass) and wilds_used > 0:
+        if action.bomb_tier >= 3:
+            f[207] = 1.0
+        elif action.bomb_tier >= 1:
+            f[207] = 0.75
+        elif len(action.cards) >= 5:
+            f[207] = 0.5
+        else:
+            f[207] = -0.5
+    rem_cnt = len(rem_hand)
+    if rem_cnt == 0:
+        f[208] = 1.0
+    else:
+        cpt = rem_cnt / (after.turns if after.turns > 1 else 1)
+        f[208] = (6.0 if cpt > 6.0 else cpt) / 6.0
+    f[209] = (after.singles_count / after.turns) if after.turns > 0 else 0.0
+
+    f[210] = beliefs.passed_pair_rank[p_seat] / 16.0
+    p_five_min = min(beliefs.passed_full_house_rank[p_seat], beliefs.passed_straight_rank[p_seat])
+    f[211] = p_five_min / 16.0
+    if (not is_pass) and action.bomb_tier == 0:
+        a_len_k = len(action.cards)
+        a_pr_k = action.primary_rank
+        r_pt = _passed_rank_for_type(beliefs, r_opp, action.type)
+        l_pt = _passed_rank_for_type(beliefs, l_opp, action.type)
+        p_pt = _passed_rank_for_type(beliefs, p_seat, action.type)
+        if is_leading:
+            if r_cnt > 0 and (r_cnt < a_len_k or (r_pt < 16 and r_pt <= a_pr_k)):
+                f[212] = 1.0
+            if 0 < p_cnt <= 10 and p_cnt >= a_len_k and a_pr_k <= 10 and p_pt > a_pr_k:
+                f[213] = 1.0
+        if (r_cnt > 0 or l_cnt > 0):
+            r_weak = (r_cnt == 0) or (r_cnt < a_len_k) or (r_pt < 16 and r_pt <= a_pr_k)
+            l_weak = (l_cnt == 0) or (l_cnt < a_len_k) or (l_pt < 16 and l_pt <= a_pr_k)
+            if r_weak and l_weak:
+                f[216] = 1.0
+    f[214] = min(beliefs.non_partner_passes[p_seat], 6) / 6.0
+    f[215] = min(beliefs.play_count[p_seat], 10) / 10.0
+    f[217] = (
+        1.0
+        if (is_pass and last_by_p and last_combo is not None and (last_combo.primary_rank >= 12 or (0 < p_cnt <= 7)))
+        else 0.0
+    )
+
+    f[218] = (my_cnt - p_cnt) / 27.0
+    my_team_min = 0 if p_cnt == 0 else (rem_cnt if rem_cnt < p_cnt else p_cnt)
+    opp_team_min = 0 if (r_cnt == 0 or l_cnt == 0) else (r_cnt if r_cnt < l_cnt else l_cnt)
+    f[219] = (opp_team_min - my_team_min) / 27.0
+    f[220] = ((r_cnt + l_cnt) - (rem_cnt + p_cnt)) / 54.0
+    p_turn_diff = (after.turns - (p_cnt / 3.0)) / 8.0
+    f[221] = 1.5 if p_turn_diff > 1.5 else (-1.5 if p_turn_diff < -1.5 else p_turn_diff)
+    if r_cnt > 0:
+        rp = (6.0 - r_cnt) / 5.0
+        f[222] = 1.0 if rp > 1.0 else (0.0 if rp < 0.0 else rp)
+    if l_cnt > 0:
+        lp = (6.0 - l_cnt) / 5.0
+        f[223] = 1.0 if lp > 1.0 else (0.0 if lp < 0.0 else lp)
+
     return f
 
 
@@ -1165,6 +1335,19 @@ def extract_batch_features(
     base[186] = (min_opp - p_cnt) / 27.0 if p_cnt > 0 else 0.5
     base[188] = 1.0 if (0 < l_cnt <= 3 and (p_cnt == 0 or p_cnt >= 6)) else 0.0
 
+    # State-invariant parts of Block K (210..211, 214..215, 218, 222..223)
+    base[210] = beliefs.passed_pair_rank[p_seat] / 16.0
+    base[211] = min(beliefs.passed_full_house_rank[p_seat], beliefs.passed_straight_rank[p_seat]) / 16.0
+    base[214] = min(beliefs.non_partner_passes[p_seat], 6) / 6.0
+    base[215] = min(beliefs.play_count[p_seat], 10) / 10.0
+    base[218] = (my_cnt - p_cnt) / 27.0
+    if r_cnt > 0:
+        rp = (6.0 - r_cnt) / 5.0
+        base[222] = 1.0 if rp > 1.0 else (0.0 if rp < 0.0 else rp)
+    if l_cnt > 0:
+        lp = (6.0 - l_cnt) / 5.0
+        base[223] = 1.0 if lp > 1.0 else (0.0 if lp < 0.0 else lp)
+
     # Broadcast state-invariant features
     out[:] = base
 
@@ -1173,7 +1356,7 @@ def extract_batch_features(
     max_opp_cnt = r_cnt if r_cnt > l_cnt else l_cnt
     no_unseen_bomb_threat = max_opp_cnt < 4 or unseen_four_threats == 0
 
-    # Precompute higher-unseen lookup for SINGLE/PAIR is_top checks
+    # Precompute higher-unseen lookup for SINGLE/PAIR is_top & boss checks
     higher_unseen_sum = [0] * 17
     higher_pair_poss = [False] * 17
     acc = 0
@@ -1186,6 +1369,10 @@ def extract_batch_features(
         if u >= 2:
             has_p = True
 
+    before_boss = _count_boss_groups(before, higher_unseen_sum, higher_pair_poss)
+    opp_team_min = 0 if (r_cnt == 0 or l_cnt == 0) else (r_cnt if r_cnt < l_cnt else l_cnt)
+    yield_strong_p = last_by_p and last_combo is not None and (last_combo.primary_rank >= 12 or (0 < p_cnt <= 7))
+
     empty_part = HandPartition(0, 0, 0.0, 0, 10.0, 1.0, 0.0, 0)
     len_fo = len(finish_order)
     fo0_is_p = len_fo == 1 and finish_order[0] == p_seat
@@ -1194,12 +1381,18 @@ def extract_batch_features(
     for row_i, action in enumerate(actions):
         f = out[row_i]
         a_idx = -1
+        wilds_used = 0
+        used_rj = 0
+        used_bj = 0
+        used_lv = 0
+        used_a = 0
         if action is None:
             f[56] = 1.0
             after = before
             is_pass = True
             empties_bool = False
             a_near_sf4 = b_near_sf4
+            rem_cnt = my_cnt
         else:
             is_pass = False
             a_idx = ORDINARY_INDEX.get(action.type, -1)
@@ -1213,7 +1406,6 @@ def extract_batch_features(
             f[66] = pr / 16.0
             f[67] = a_len / 10.0
 
-            wilds_used = 0
             uses_high = 0
             breaks_bomb = 0
             used_ids = set()
@@ -1223,12 +1415,21 @@ def extract_batch_features(
                 if w:
                     wilds_used += 1
                 lv = level_order_value(c[1], level)
+                if lv == 16:
+                    used_rj += 1
+                elif lv == 15:
+                    used_bj += 1
+                elif lv == 14:
+                    used_lv += 1
+                elif lv == 13:
+                    used_a += 1
                 if lv >= 14:
                     uses_high = 1
                 if bt == 0 and (not w) and my_counts[lv - 2] >= 4:
                     breaks_bomb = 1
 
             empties_bool = a_len == my_cnt
+            rem_cnt = my_cnt - a_len
             f[68] = wilds_used / 2.0
             f[69] = 1.0 if empties_bool else 0.0
             f[70] = float(breaks_bomb)
@@ -1364,6 +1565,7 @@ def extract_batch_features(
         ctrl_ratio = after.control_count / (after.turns if after.turns > 1 else 1.0)
         f[190] = (2.0 if ctrl_ratio > 2.0 else ctrl_ratio) / 2.0
 
+        exact_match = False
         if not is_pass:
             bt = action.bomb_tier
             pr = action.primary_rank
@@ -1388,6 +1590,89 @@ def extract_batch_features(
                 f[189] = 1.0
             if bt == 0 and a_len >= 2 and after.turns < before.turns:
                 f[191] = 1.0
+
+        # Block K action-dependent (192..209, 212..213, 216..217, 219..221)
+        after_boss = before_boss if is_pass else _count_boss_groups(after, higher_unseen_sum, higher_pair_poss)
+        f[192] = (my_counts[14] - used_rj) / 2.0
+        f[193] = (my_counts[13] - used_bj) / 2.0
+        f[194] = (my_counts[12] - used_lv) / 8.0
+        f[195] = (wilds_in_hand - wilds_used) / 2.0
+        f[196] = (my_counts[11] - used_a) / 8.0
+        f[197] = min(after_boss, 6) / 6.0
+        boss_delta = (after_boss - before_boss) / 3.0
+        f[198] = 1.0 if boss_delta > 1.0 else (-1.0 if boss_delta < -1.0 else boss_delta)
+        if after.turns == 0:
+            f[199] = 1.0
+        else:
+            boss_ratio = after_boss / after.turns
+            f[199] = (2.0 if boss_ratio > 2.0 else boss_ratio) / 2.0
+
+        new_low_singles = after.singles_count - before.singles_count
+        if new_low_singles > 0:
+            f[201] = new_low_singles / 4.0
+        pairs_delta = (after.ord_counts[1] - before.ord_counts[1]) / 3.0
+        f[202] = 1.0 if pairs_delta > 1.0 else (-1.0 if pairs_delta < -1.0 else pairs_delta)
+        fh_delta = (after.ord_counts[3] - before.ord_counts[3]) / 2.0
+        f[203] = 1.0 if fh_delta > 1.0 else (-1.0 if fh_delta < -1.0 else fh_delta)
+        f[204] = (
+            after.ord_counts[1]
+            + after.ord_counts[2]
+            + after.ord_counts[3]
+            + after.ord_counts[4]
+            + after.ord_counts[5]
+            + after.ord_counts[6]
+        ) / 8.0
+
+        if rem_cnt == 0:
+            f[208] = 1.0
+        else:
+            cpt = rem_cnt / (after.turns if after.turns > 1 else 1)
+            f[208] = (6.0 if cpt > 6.0 else cpt) / 6.0
+        if after.turns > 0:
+            f[209] = after.singles_count / after.turns
+
+        my_team_min = 0 if p_cnt == 0 else (rem_cnt if rem_cnt < p_cnt else p_cnt)
+        f[219] = (opp_team_min - my_team_min) / 27.0
+        f[220] = ((r_cnt + l_cnt) - (rem_cnt + p_cnt)) / 54.0
+        p_turn_diff = (after.turns - (p_cnt / 3.0)) / 8.0
+        f[221] = 1.5 if p_turn_diff > 1.5 else (-1.5 if p_turn_diff < -1.5 else p_turn_diff)
+
+        if is_pass:
+            if yield_strong_p:
+                f[217] = 1.0
+        else:
+            bt = action.bomb_tier
+            pr = action.primary_rank
+            a_len = len(action.cards)
+            if bt == 0 and f[73] > 0.5 and min_opp >= 8 and after.turns >= 4:
+                f[200] = 1.0
+            if (not exact_match) and bt == 0 and after.turns >= before.turns:
+                f[205] = 1.0
+            if after.bomb_power > before.bomb_power + 1e-4:
+                f[206] = 1.0
+            if wilds_used > 0:
+                if bt >= 3:
+                    f[207] = 1.0
+                elif bt >= 1:
+                    f[207] = 0.75
+                elif a_len >= 5:
+                    f[207] = 0.5
+                else:
+                    f[207] = -0.5
+            if bt == 0:
+                r_pt = _passed_rank_for_type(beliefs, r_opp, action.type)
+                l_pt = _passed_rank_for_type(beliefs, l_opp, action.type)
+                p_pt = _passed_rank_for_type(beliefs, p_seat, action.type)
+                if is_leading:
+                    if r_cnt > 0 and (r_cnt < a_len or (r_pt < 16 and r_pt <= pr)):
+                        f[212] = 1.0
+                    if 0 < p_cnt <= 10 and p_cnt >= a_len and pr <= 10 and p_pt > pr:
+                        f[213] = 1.0
+                if r_cnt > 0 or l_cnt > 0:
+                    r_weak = (r_cnt == 0) or (r_cnt < a_len) or (r_pt < 16 and r_pt <= pr)
+                    l_weak = (l_cnt == 0) or (l_cnt < a_len) or (l_pt < 16 and l_pt <= pr)
+                    if r_weak and l_weak:
+                        f[216] = 1.0
 
     return out
 

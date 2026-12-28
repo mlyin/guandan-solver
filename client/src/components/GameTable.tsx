@@ -45,6 +45,18 @@ import { computeUnseenSummary } from '@shared/ml/solver';
 import { CardBack, PlayingCard } from './PlayingCard';
 import { ChatMsg } from '../hooks/useRoomSocket';
 import { tableSound } from '../utils/sound';
+import {
+  ClientModelInfo,
+  fetchClientModelInfo,
+  getCachedModelInfo,
+  getModelDisplayName,
+  getModelVersionBadge,
+} from '../lib/staticEngine';
+import {
+  CoachMetricsTooltip,
+  ModelVersionPill,
+  PostMoveRestructurePreview,
+} from './CoachUiParts';
 
 interface GameTableProps {
   room: RoomPublicState;
@@ -114,6 +126,17 @@ export const GameTable: React.FC<GameTableProps> = ({
   const [chatText, setChatText] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
   const [cycleIdx, setCycleIdx] = useState(0);
+  const [modelInfo, setModelInfo] = useState<ClientModelInfo | null>(() => getCachedModelInfo());
+
+  useEffect(() => {
+    let active = true;
+    fetchClientModelInfo().then((info) => {
+      if (active && info) setModelInfo(info);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const prevHistoryLenRef = useRef<number>(game.history.length);
   const prevPhaseRef = useRef<string>(game.phase);
@@ -393,6 +416,15 @@ export const GameTable: React.FC<GameTableProps> = ({
     Boolean(coachAdvice) ||
     Boolean(coachTribute);
   const winProbPctNS = Math.round((game.liveWinProbNS ?? 0.5) * 100);
+  const myTeamLabel: 'N/S' | 'E/W' = mySeat !== null && mySeat % 2 === 1 ? 'E/W' : 'N/S';
+  const liveModelName = getModelDisplayName(modelInfo, coachAdvice?.modelInfo.architecture);
+  const liveVersionBadge = getModelVersionBadge(modelInfo, coachAdvice?.modelInfo.architecture);
+  const liveInputDim =
+    modelInfo?.inputDim ??
+    (() => {
+      const m = coachAdvice?.modelInfo.architecture?.match(/\((\d+)\s*->/);
+      return m ? Number(m[1]) : 192;
+    })();
 
   const renderSeatBadge = (seat: Seat, position: 'top' | 'left' | 'right') => {
     const sc = room.seats[seat];
@@ -1250,22 +1282,20 @@ export const GameTable: React.FC<GameTableProps> = ({
           <div className="lg:col-span-4 space-y-4">
             {coachAdvice ? (
               <div className="rounded-2xl border border-cyan-400/40 bg-jade-950/90 p-4 space-y-3 shadow-xl">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-cyan-300 text-xs font-bold uppercase tracking-wider">
-                    <Brain className="w-4 h-4" />
-                    ML Strategy Coach
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[10px] font-mono text-stone-400">
-                      {coachAdvice.modelInfo.rolloutsRun > 0
-                        ? `α–β (${coachAdvice.modelInfo.rolloutsRun})`
-                        : '192D Net'}{' '}
-                      · {coachAdvice.modelInfo.computeMs}ms
-                    </span>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-cyan-300 text-xs font-bold uppercase tracking-wider min-w-0">
+                      <Brain className="w-4 h-4 shrink-0" />
+                      <span className="truncate">ML Strategy Coach</span>
+                      <ModelVersionPill
+                        modelInfo={modelInfo}
+                        fallbackArchitecture={coachAdvice.modelInfo.architecture}
+                      />
+                    </div>
                     <button
                       onClick={() => setAutoCoach((v) => !v)}
                       className={[
-                        'px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold border transition',
+                        'px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold border transition shrink-0',
                         autoCoach
                           ? 'bg-cyan-500/25 border-cyan-400/50 text-cyan-200'
                           : 'bg-white/5 border-white/15 text-stone-400 hover:text-stone-200',
@@ -1274,6 +1304,15 @@ export const GameTable: React.FC<GameTableProps> = ({
                     >
                       Auto {autoCoach ? 'ON' : 'OFF'}
                     </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-mono text-stone-400">
+                      {coachAdvice.modelInfo.rolloutsRun > 0
+                        ? `α–β (${coachAdvice.modelInfo.rolloutsRun})`
+                        : `${liveInputDim}D Net`}{' '}
+                      · {coachAdvice.modelInfo.computeMs}ms
+                    </span>
+                    <CoachMetricsTooltip teamLabel={myTeamLabel} align="right" compact />
                   </div>
                 </div>
 
@@ -1293,34 +1332,49 @@ export const GameTable: React.FC<GameTableProps> = ({
                         <span className="text-xs font-bold text-white">
                           #{idx + 1} {m.combo ? m.combo.label : 'PASS'}
                         </span>
-                        <span className="font-mono text-xs text-emerald-300 font-bold">
+                        <span className="font-mono text-xs text-emerald-300 font-bold shrink-0">
                           {(m.rolloutWinProb * 100).toFixed(0)}% W ·{' '}
-                          {m.expectedLevelGain >= 0 ? '+' : ''}
-                          {m.expectedLevelGain.toFixed(2)} lv
+                          <span
+                            className={
+                              m.expectedLevelGain >= 0 ? 'text-amber-300' : 'text-rose-300'
+                            }
+                          >
+                            {m.expectedLevelGain >= 0 ? '+' : ''}
+                            {m.expectedLevelGain.toFixed(2)} lv
+                          </span>
                         </span>
                       </div>
                       <p className="text-[11px] text-stone-300 mt-1">{m.reasoning[0]}</p>
+                      {m.combo !== null && (
+                        <PostMoveRestructurePreview
+                          before={coachAdvice.handPartition}
+                          after={m.postMovePartition}
+                          playedCombo={m.combo}
+                          variant="compact"
+                        />
+                      )}
                     </button>
                   ))}
                 </div>
               </div>
             ) : autoCoach && room.allowCoachHint && !coachTribute ? (
               <div className="rounded-2xl border border-cyan-400/30 bg-jade-950/85 p-4 space-y-2 shadow-xl">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-cyan-300 text-xs font-bold uppercase tracking-wider">
-                    <Brain className="w-4 h-4" />
-                    ML Strategy Coach
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-cyan-300 text-xs font-bold uppercase tracking-wider min-w-0">
+                    <Brain className="w-4 h-4 shrink-0" />
+                    <span className="truncate">ML Strategy Coach</span>
+                    <ModelVersionPill modelInfo={modelInfo} />
                   </div>
                   <button
                     onClick={() => setAutoCoach(false)}
-                    className="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-cyan-500/25 border border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/35 transition"
+                    className="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-cyan-500/25 border border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/35 transition shrink-0"
                   >
                     Auto ON
                   </button>
                 </div>
                 <p className="text-xs text-stone-300">
                   {coachLoading
-                    ? 'Evaluating candidate plays with DanZero-v5 192D Set-Context ResNet & exact PIMC α–β endgame search...'
+                    ? `Evaluating candidate plays with ${liveModelName} (${liveVersionBadge} · ${liveInputDim}D) & exact PIMC α–β endgame search...`
                     : game.phase === 'HAND_OVER' || game.phase === 'MATCH_OVER'
                     ? 'Hand complete — Auto Coach will resume on the next deal.'
                     : `Waiting for ${room.seats[game.currentTurn].name} — Auto Coach will run automatically on your turn.`}

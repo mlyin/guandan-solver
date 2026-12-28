@@ -38,7 +38,9 @@ import {
   computePartitionBombStats,
   extractPassBeliefs,
   extractStateActionFeatures,
+  extractWorldStateFeatures,
   FeatureContext,
+  ORACLE_DIM,
 } from './features.js';
 import { GuanDanNeuralNet, ModelWeightsFile, NeuralPrediction } from './neuralNet.js';
 
@@ -78,6 +80,16 @@ export interface SolvePositionInput {
   searchMode?: 'neural_lookahead' | 'heuristic_rollout' | 'none';
   /** Maximum active cards to trigger exact PIMC alpha-beta endgame search (default 20 for master/UI, 16 for strong) */
   abMaxActiveCards?: number;
+  /** Soft tactical prior multiplier (default 0.12; hard zero-blunder safety floors stay active unless pureNeural=true) */
+  priorScale?: number;
+  /** Soft exact-endgame 1-2 ply adjustment multiplier (default 0.12; forced checkmate guards stay active) */
+  endgameSoftScale?: number;
+  /** Weight [0..1] on DanZero-v6 4-hand neural world critic at PIMC alpha-beta depth cutoffs (default 0.35 when available) */
+  leafNeuralWeight?: number;
+  /** Per-world cap on unique deep neural world leaf evaluations inside PIMC alpha-beta (default 60) */
+  maxNeuralLeavesPerWorld?: number;
+  /** Pure neural evaluation mode for zero-leak ablations (disables tactical/endgame priors except immediate hand-emptying win) */
+  pureNeural?: boolean;
 }
 
 const STATIC_FULL_DECK: readonly Card[] = createDeck();
@@ -115,8 +127,10 @@ export interface SeatBelief {
   passedStraightAtCurrent: boolean;
   /** Soft upper bound on Tube top natural rank (3..14; 17 = unconstrained) */
   passedTubeRank: number;
+  passedTubeAtCurrent: boolean;
   /** Soft upper bound on Plate top natural rank (2..14; 17 = unconstrained) */
   passedPlateRank: number;
+  passedPlateAtCurrent: boolean;
   /** General soft upper bound on any 5-card ordinary play */
   passedFiveCardRank: number;
   /** Soft upper bound on bomb tier (9 = unconstrained, 0 = likely no bomb) */
@@ -135,6 +149,36 @@ export interface SeatBelief {
   likelyPair2: boolean;
   /** Count of non-partner passes recorded at current card count */
   recentNonPartnerPasses: number;
+  /** DanZero-v6 positive-play & tempo/void tracking across all combo types */
+  bombsPlayedCount: number;
+  maxBombTierPlayed: number;
+  positivePlaysCount: number;
+  positivePlaysByType: {
+    SINGLE: number;
+    PAIR: number;
+    TRIPLE: number;
+    FULL_HOUSE: number;
+    STRAIGHT: number;
+    TUBE: number;
+    PLATE: number;
+  };
+  lastPlayType: ComboType | null;
+  lastPlayRank: number;
+  highestOrdinarySinglePlayed: number;
+  seizedControlCount: number;
+  /** Partner yields tracked separately (never contaminate opponent-pass bounds!) */
+  yieldedToPartnerCount: number;
+  yieldedToPartnerLow: boolean;
+  /** Posterior void/weakness probability [0..1] per ordinary combo type */
+  voidProbByType: {
+    SINGLE: number;
+    PAIR: number;
+    TRIPLE: number;
+    FULL_HOUSE: number;
+    STRAIGHT: number;
+    TUBE: number;
+    PLATE: number;
+  };
 }
 
 /**
@@ -250,7 +294,8 @@ function mulberry32(seed: number): () => number {
 
 /**
  * Build full per-seat Bayesian beliefs from play history across ALL combo types
- * (SINGLE, PAIR, TRIPLE, STRAIGHT, FULL_HOUSE, TUBE, PLATE, and bombs), ignoring partner yields.
+ * (positive plays AND passes for SINGLE, PAIR, TRIPLE, STRAIGHT, FULL_HOUSE, TUBE, PLATE, and bombs),
+ * keeping partner yields strictly separated from opponent pass bounds.
  */
 export function buildSeatBeliefs(
   history: PlayRecord[] | undefined,
@@ -268,7 +313,9 @@ export function buildSeatBeliefs(
     passedStraightRank: 17,
     passedStraightAtCurrent: false,
     passedTubeRank: 17,
+    passedTubeAtCurrent: false,
     passedPlateRank: 17,
+    passedPlateAtCurrent: false,
     passedFiveCardRank: 17,
     maxBombTier: 9,
     maxBombRankAtTier: 16,
@@ -280,6 +327,33 @@ export function buildSeatBeliefs(
     likelySixCardProb: 0,
     likelyPair2: false,
     recentNonPartnerPasses: 0,
+    bombsPlayedCount: 0,
+    maxBombTierPlayed: 0,
+    positivePlaysCount: 0,
+    positivePlaysByType: {
+      SINGLE: 0,
+      PAIR: 0,
+      TRIPLE: 0,
+      FULL_HOUSE: 0,
+      STRAIGHT: 0,
+      TUBE: 0,
+      PLATE: 0,
+    },
+    lastPlayType: null,
+    lastPlayRank: 0,
+    highestOrdinarySinglePlayed: 0,
+    seizedControlCount: 0,
+    yieldedToPartnerCount: 0,
+    yieldedToPartnerLow: false,
+    voidProbByType: {
+      SINGLE: 0,
+      PAIR: 0,
+      TRIPLE: 0,
+      FULL_HOUSE: 0,
+      STRAIGHT: 0,
+      TUBE: 0,
+      PLATE: 0,
+    },
   });
 
   const beliefs: [SeatBelief, SeatBelief, SeatBelief, SeatBelief] = [
@@ -313,14 +387,84 @@ export function buildSeatBeliefs(
     }
 
     if (rec.combo !== null) {
-      if (rec.combo.type === 'PAIR') pairPlayCount[rec.seat]++;
-      activeCombo = rec.combo;
+      const b = beliefs[rec.seat];
+      const c = rec.combo;
+      b.positivePlaysCount++;
+      b.lastPlayType = c.type;
+      b.lastPlayRank = c.primaryRank;
+
+      if (c.bombTier > 0) {
+        b.bombsPlayedCount++;
+        if (c.bombTier > b.maxBombTierPlayed) b.maxBombTierPlayed = c.bombTier;
+        b.seizedControlCount++;
+      } else {
+        if (c.type === 'PAIR') pairPlayCount[rec.seat]++;
+        switch (c.type) {
+          case 'SINGLE':
+            b.positivePlaysByType.SINGLE++;
+            if (c.primaryRank > b.highestOrdinarySinglePlayed) {
+              b.highestOrdinarySinglePlayed = c.primaryRank;
+            }
+            // Relax stale historical single pass bound if seat restructured & later played a higher single
+            if (!b.passedSingleAtCurrent && b.passedSingleRank < 17 && c.primaryRank > b.passedSingleRank) {
+              b.passedSingleRank = Math.min(17, c.primaryRank + 1);
+            }
+            break;
+          case 'PAIR':
+            b.positivePlaysByType.PAIR++;
+            if (!b.passedPairAtCurrent && b.passedPairRank < 17 && c.primaryRank > b.passedPairRank) {
+              b.passedPairRank = Math.min(17, c.primaryRank + 1);
+            }
+            break;
+          case 'TRIPLE':
+            b.positivePlaysByType.TRIPLE++;
+            if (!b.passedTripleAtCurrent && b.passedTripleRank < 17 && c.primaryRank > b.passedTripleRank) {
+              b.passedTripleRank = Math.min(17, c.primaryRank + 1);
+            }
+            break;
+          case 'FULL_HOUSE':
+            b.positivePlaysByType.FULL_HOUSE++;
+            if (!b.passedFullHouseAtCurrent && b.passedFullHouseRank < 17 && c.primaryRank > b.passedFullHouseRank) {
+              b.passedFullHouseRank = Math.min(17, c.primaryRank + 1);
+            }
+            break;
+          case 'STRAIGHT':
+            b.positivePlaysByType.STRAIGHT++;
+            if (!b.passedStraightAtCurrent && b.passedStraightRank < 17 && c.primaryRank > b.passedStraightRank) {
+              b.passedStraightRank = Math.min(17, c.primaryRank + 1);
+            }
+            break;
+          case 'TUBE':
+            b.positivePlaysByType.TUBE++;
+            if (!b.passedTubeAtCurrent && b.passedTubeRank < 17 && c.primaryRank > b.passedTubeRank) {
+              b.passedTubeRank = Math.min(17, c.primaryRank + 1);
+            }
+            break;
+          case 'PLATE':
+            b.positivePlaysByType.PLATE++;
+            if (!b.passedPlateAtCurrent && b.passedPlateRank < 17 && c.primaryRank > b.passedPlateRank) {
+              b.passedPlateRank = Math.min(17, c.primaryRank + 1);
+            }
+            break;
+        }
+        if (c.primaryRank >= 13 || (c.cards.length >= 5 && c.primaryRank >= 11)) {
+          b.seizedControlCount++;
+        }
+      }
+      activeCombo = c;
       activeSeat = rec.seat;
       activeRemainingAfter = rec.remainingAfter;
     } else if (activeCombo !== null && activeSeat !== null) {
-      // Ignore partner yields
+      // Keep partner yields strictly separated from opponent pass bounds
       const yieldedToPartner = seatTeam(rec.seat) === seatTeam(activeSeat);
-      if (yieldedToPartner) continue;
+      if (yieldedToPartner) {
+        const bp = beliefs[rec.seat];
+        bp.yieldedToPartnerCount++;
+        if (activeCombo.bombTier === 0 && activeCombo.primaryRank <= 10 && rec.remainingAfter >= 14) {
+          bp.yieldedToPartnerLow = true;
+        }
+        continue;
+      }
 
       const b = beliefs[rec.seat];
       const curCnt = handCounts[rec.seat];
@@ -348,13 +492,23 @@ export function buildSeatBeliefs(
           (atCurrent || rec.remainingAfter <= 12 || activeRemainingAfter <= 6)
         ) {
           b.noBombProb = Math.max(b.noBombProb, atCurrent ? 0.78 : 0.62);
+        } else if (
+          activeCombo.bombTier === 2 &&
+          activeCombo.primaryRank <= 10 &&
+          (atCurrent || activeRemainingAfter <= 4)
+        ) {
+          b.noBombProb = Math.max(b.noBombProb, atCurrent ? 0.65 : 0.45);
         }
       } else {
         // Passed an opponent's ordinary play
-        if (activeRemainingAfter <= 2) {
+        if (activeRemainingAfter <= 1) {
+          b.noBombProb = Math.max(b.noBombProb, atCurrent ? 0.94 : 0.82);
+        } else if (activeRemainingAfter <= 2) {
           b.noBombProb = Math.max(b.noBombProb, atCurrent ? 0.90 : 0.78);
         } else if (activeRemainingAfter <= 4) {
           b.noBombProb = Math.max(b.noBombProb, atCurrent ? 0.75 : 0.55);
+        } else if (b.bombsPlayedCount >= 2 && activeRemainingAfter <= 6 && b.recentNonPartnerPasses >= 2) {
+          b.noBombProb = Math.max(b.noBombProb, 0.55);
         }
 
         switch (activeCombo.type) {
@@ -382,9 +536,11 @@ export function buildSeatBeliefs(
             break;
           case 'TUBE':
             b.passedTubeRank = Math.min(b.passedTubeRank, activeCombo.primaryRank);
+            if (atCurrent) b.passedTubeAtCurrent = true;
             break;
           case 'PLATE':
             b.passedPlateRank = Math.min(b.passedPlateRank, activeCombo.primaryRank);
+            if (atCurrent) b.passedPlateAtCurrent = true;
             break;
         }
 
@@ -395,11 +551,25 @@ export function buildSeatBeliefs(
     }
   }
 
-  // Derive structural posteriors for low-card seats (2, 3, 4, 5, 6 cards)
+  const calcVoidProb = (passedRank: number, atCurrent: boolean, maxRef: number): number => {
+    if (passedRank >= 17) return 0;
+    const norm = clamp((maxRef - passedRank) / Math.max(1, maxRef - 3), 0, 1);
+    return round4(clamp((atCurrent ? 0.45 : 0.22) + (atCurrent ? 0.47 : 0.38) * norm, 0, 0.94));
+  };
+
+  // Derive structural posteriors & per-type void probabilities for every seat
   for (let s = 0 as Seat; s < 4; s = (s + 1) as Seat) {
     const b = beliefs[s];
     const cnt = handCounts[s];
     const pTypes = passedTypesAtCurrent[s];
+
+    b.voidProbByType.SINGLE = calcVoidProb(b.passedSingleRank, b.passedSingleAtCurrent, 15);
+    b.voidProbByType.PAIR = calcVoidProb(b.passedPairRank, b.passedPairAtCurrent, 15);
+    b.voidProbByType.TRIPLE = calcVoidProb(b.passedTripleRank, b.passedTripleAtCurrent, 14);
+    b.voidProbByType.FULL_HOUSE = calcVoidProb(b.passedFullHouseRank, b.passedFullHouseAtCurrent, 14);
+    b.voidProbByType.STRAIGHT = calcVoidProb(b.passedStraightRank, b.passedStraightAtCurrent, 13);
+    b.voidProbByType.TUBE = calcVoidProb(b.passedTubeRank, b.passedTubeAtCurrent, 13);
+    b.voidProbByType.PLATE = calcVoidProb(b.passedPlateRank, b.passedPlateAtCurrent, 13);
 
     if (cnt === 2) {
       if (b.passedSingleAtCurrent) {
@@ -412,6 +582,8 @@ export function buildSeatBeliefs(
       }
       if (b.passedPairAtCurrent && b.passedPairRank <= 6 && !b.passedSingleAtCurrent) {
         b.likelyPairProb = Math.min(b.likelyPairProb, 0.2);
+      } else if (b.passedPairAtCurrent && b.passedSingleAtCurrent && b.passedPairRank <= 6 && b.passedSingleRank >= 10) {
+        b.likelyPairProb = Math.min(b.likelyPairProb, 0.32);
       } else if (pairPlayCount[s] >= 2 && b.passedPairRank >= 12) {
         b.likelyPairProb = Math.max(b.likelyPairProb, 0.44);
       }
@@ -464,6 +636,9 @@ export function buildSeatBeliefs(
         (pTypes.has('STRAIGHT') || pTypes.has('FULL_HOUSE') ? 1 : 0);
       if (subTypes >= 2) b.likelySixCardProb = 0.64;
       else if (subTypes === 1) b.likelySixCardProb = 0.40;
+      if (b.passedTubeAtCurrent && b.passedTubeRank <= 6 && b.passedPlateAtCurrent && b.passedPlateRank <= 5) {
+        b.likelySixCardProb = Math.min(b.likelySixCardProb, 0.18);
+      }
     }
   }
 
@@ -505,6 +680,8 @@ function cardBeliefWeight(
   if (lv > belief.passedSingleRank) {
     if (currentRankCount >= 1 && lv <= belief.passedPairRank) {
       w *= 0.45;
+    } else if (card.rank >= 15 && belief.passedSingleAtCurrent && belief.passedSingleRank <= 13) {
+      w *= 0.025;
     } else if (lv === belief.passedSingleRank + 1) {
       w *= belief.passedSingleAtCurrent ? 0.12 : 0.28;
     } else {
@@ -522,12 +699,14 @@ function cardBeliefWeight(
     w *= belief.passedTripleAtCurrent ? 0.05 : 0.14;
   }
 
-  // 4. Bomb soft upper bound (passing a bomb or failing to bomb critical endgame threats)
+  // 4. Bomb soft upper bound (passing a bomb, failing to bomb critical threats, or bomb exhaustion)
   if (currentRankCount >= 3 && card.rank <= 14) {
     const nextCnt = currentRankCount + 1;
     const nextTier = nextCnt === 4 ? 1 : nextCnt === 5 ? 2 : nextCnt - 2;
-    if (belief.noBombProb > 0.5) {
+    if (belief.noBombProb > 0.45) {
       w *= Math.max(0.06, 1.0 - 0.85 * belief.noBombProb);
+    } else if (belief.bombsPlayedCount >= 2) {
+      w *= 0.55;
     }
     if (
       nextTier > belief.maxBombTier ||
@@ -852,7 +1031,12 @@ function sampleDeterminizedDeals(
             if (a && a.length >= 2 && m && m.length >= 2 && z && z.length >= 2) {
               cand6.push({
                 idxs: [a[0], a[1], m[0], m[1], z[0], z[1]],
-                weight: win.topRank <= b.passedTubeRank ? 1.5 : 0.1,
+                weight:
+                  win.topRank <= b.passedTubeRank
+                    ? 1.5
+                    : b.passedTubeAtCurrent
+                    ? 0.06
+                    : 0.14,
               });
             }
           }
@@ -862,7 +1046,12 @@ function sampleDeterminizedDeals(
             if (a && a.length >= 3 && z && z.length >= 3) {
               cand6.push({
                 idxs: [a[0], a[1], a[2], z[0], z[1], z[2]],
-                weight: win.topRank <= b.passedPlateRank ? 1.5 : 0.1,
+                weight:
+                  win.topRank <= b.passedPlateRank
+                    ? 1.5
+                    : b.passedPlateAtCurrent
+                    ? 0.06
+                    : 0.14,
               });
             }
           }
@@ -1077,7 +1266,8 @@ function grandmasterTacticalAdjustment(
   before: HandPartition,
   after: HandPartition,
   seatBeliefs?: [SeatBelief, SeatBelief, SeatBelief, SeatBelief],
-  partnerSignal?: PartnerSignal
+  partnerSignal?: PartnerSignal,
+  priorScale = 0.15
 ): number {
   const { seat, hand, level, handCounts, lastCombo, lastComboSeat, finishOrder } = ctx;
   const pSeat = partnerSeat(seat);
@@ -1103,6 +1293,7 @@ function grandmasterTacticalAdjustment(
     return 3.0;
   }
 
+  let hardFloor = 0;
   let adj = 0;
 
   if (action === null) {
@@ -1125,14 +1316,13 @@ function grandmasterTacticalAdjustment(
     } else if (minOpp <= 3) {
       adj -= 0.55;
     }
-    return adj * 0.15;
+    return adj * priorScale;
   }
 
   const isBomb = action.bombTier > 0;
   const wildsUsed = action.cards.filter((c) => isWildCard(c, level)).length;
 
-  // 1. Bomb Conservation & Timing (hard safety floors + 0.15x calibrated soft prior)
-  const PRIOR_SCALE = 0.15;
+  // 1. Bomb Conservation & Timing (hard safety floors + calibrated soft prior)
   if (isBomb) {
     if (lastByPartner) {
       if (partnerCnt > 0 || rightOppCnt === 0) {
@@ -1211,16 +1401,20 @@ function grandmasterTacticalAdjustment(
         !rightOppThreatensSameSize
       ) {
         adj += 1.0 + (10 - action.primaryRank) * 0.03;
+        if (partnerCnt <= 2 && action.primaryRank <= 9 && (rightOppCnt === 0 || rightOppCnt >= 10)) {
+          adj += 1.6;
+        }
         if (partnerCnt === 2 && (partnerBelief?.likelyPairProb ?? 0) >= 0.5) adj += 0.25;
-        if (partnerRacingOut && (rightOppCnt === 0 || rightOppCnt >= 6)) adj += 4.2; // Crisp exact racing feed (+0.63 after 0.15x)
+        if (partnerRacingOut && (rightOppCnt === 0 || rightOppCnt >= 6)) adj += 4.2;
       }
 
-      // Seat-order blocking (顶下家): NEVER gift-wrap rightOpp's exact winning card count!
-      // Weighted so exact 1/2/3/5-card finishing blocks remain decisive after 0.15x soft prior scaling
+      // Seat-order blocking (顶下家): hard zero-blunder safety floors for exact 1/2-card gift wraps
+      // + calibrated soft priors for broader blocking & belief amplification
       if (rightOppCnt === 1) {
         if (action.type === 'SINGLE') {
-          if (action.primaryRank <= 10) adj -= 14.0;
-          else if (action.primaryRank <= 13) adj -= 9.5;
+          if (action.primaryRank <= 10) hardFloor -= 2.1;
+          else if (action.primaryRank <= 12) hardFloor -= 1.425;
+          else if (action.primaryRank === 13) adj -= 9.5;
           else adj += 1.5;
         } else if (action.cards.length >= 2) {
           adj += 3.0;
@@ -1228,8 +1422,12 @@ function grandmasterTacticalAdjustment(
       } else if (rightOppCnt === 2) {
         const pairBelief = rightBelief?.likelyPairProb ?? 0;
         if (action.type === 'PAIR') {
-          if (action.primaryRank <= 11) adj -= 11.5 + 8.5 * pairBelief;
-          else if (action.primaryRank <= 13) adj -= 3.5 + 5.0 * pairBelief;
+          if (action.primaryRank <= 11) {
+            hardFloor -= 1.725;
+            adj -= 8.5 * pairBelief;
+          } else if (action.primaryRank <= 13) {
+            adj -= 3.5 + 5.0 * pairBelief;
+          }
         } else if (action.cards.length >= 3) {
           adj += 0.8;
         } else if (action.type === 'SINGLE') {
@@ -1273,7 +1471,7 @@ function grandmasterTacticalAdjustment(
         after.bombs >= 1
       ) {
         // Gentle nudge ONLY for clean <=5-turn standalone Joker takeover with bomb backup
-        adj += 0.55;
+        adj += 0.75;
       }
 
       // Follow-blocking leftOpp into a 1-2 card rightOpp
@@ -1314,7 +1512,7 @@ function grandmasterTacticalAdjustment(
     }
   }
 
-  return adj * PRIOR_SCALE;
+  return hardFloor + adj * priorScale;
 }
 
 interface EndgameContext {
@@ -1505,7 +1703,8 @@ function endgameExactCheck(
   after: HandPartition,
   eg: EndgameContext,
   beliefs: [SeatBelief, SeatBelief, SeatBelief, SeatBelief],
-  rules: RulesConfig
+  rules: RulesConfig,
+  endgameSoftScale = 0.15
 ): { adj: number; extraTags: string[]; extraReason: string | null } {
   const pSeat = partnerSeat(input.seat);
   const rightOpp = nextSeatCCW(input.seat);
@@ -1695,7 +1894,7 @@ function endgameExactCheck(
     }
   }
 
-  return { adj: exactMateAdj + 0.15 * adj, extraTags, extraReason };
+  return { adj: exactMateAdj + endgameSoftScale * adj, extraTags, extraReason };
 }
 
 /**
@@ -2178,8 +2377,27 @@ function runDeterminizedRollouts(
 }
 
 // ============================================================================
-// TRUE PIMC ALPHA-BETA / MINIMAX EXACT ENDGAME TREE SOLVER (DanZero-v4)
+// TRUE PIMC ALPHA-BETA / MINIMAX EXACT ENDGAME TREE SOLVER (DanZero-v6)
 // ============================================================================
+
+const COMBO_TYPE_CODE: Record<ComboType, number> = {
+  SINGLE: 1,
+  PAIR: 2,
+  TRIPLE: 3,
+  FULL_HOUSE: 4,
+  STRAIGHT: 5,
+  TUBE: 6,
+  PLATE: 7,
+  BOMB_4: 8,
+  BOMB_5: 9,
+  STRAIGHT_FLUSH: 10,
+  BOMB_6: 11,
+  BOMB_7: 12,
+  BOMB_8: 13,
+  BOMB_9: 14,
+  BOMB_10: 15,
+  FOUR_JOKERS: 16,
+};
 
 interface EndgameCachedMove {
   combo: Combo;
@@ -2187,11 +2405,18 @@ interface EndgameCachedMove {
   empties: boolean;
 }
 
+interface EndgamePartCacheEntry {
+  part: HandPartition;
+  bombPower: number;
+}
+
 interface EndgameTTEntry {
   depth: number;
   value: number;
   /** 0 = EXACT, 1 = LOWERBOUND (fail-high), 2 = UPPERBOUND (fail-low) */
   flag: 0 | 1 | 2;
+  /** PV / cutoff move hint: -1 = PASS, 0 = none, >0 = moveMask */
+  bestMoveMask: number;
 }
 
 interface EndgameABResult {
@@ -2226,6 +2451,18 @@ function cardsFromMask(baseHand: Card[], mask: number): Card[] {
   return out;
 }
 
+/** Zero-allocation mask-to-hand reconstruction into a reusable destination array */
+function cardsFromMaskInto(baseHand: Card[], mask: number, dst: Card[]): void {
+  dst.length = 0;
+  let m = mask;
+  while (m !== 0) {
+    const lsb = m & -m;
+    const idx = 31 - Math.clz32(lsb);
+    dst.push(baseHand[idx]);
+    m ^= lsb;
+  }
+}
+
 /** Exact Win-First Pagat 2v2 team payoff in {-3.6, -2.8, -2.2, +2.2, +2.8, +3.6} from `myTeam`'s perspective */
 function exactTerminalPayoff(finishOrder: Seat[], myTeam: number): number {
   const first = finishOrder[0];
@@ -2237,20 +2474,22 @@ function exactTerminalPayoff(finishOrder: Seat[], myTeam: number): number {
 }
 
 /**
- * Bounded Exact 2v2 PIMC Alpha-Beta Tree Search over belief-sampled CRN worlds.
+ * Bounded Exact 2v2 PIMC Alpha-Beta Tree Search over belief-sampled CRN worlds (DanZero-v6).
  *
- * Solves sharp multi-turn endgames (total active cards <= 16 or total unseen <= 12)
- * provably by running 2v2 team minimax (both partners maximize, both opponents minimize)
- * with bitmask move caching, transposition tables, forced-pass depth extension, and
- * fair rollover node budgeting across 8-12 belief-sampled CRN worlds (1 world when
- * only 1 other active seat remains, i.e., perfect information!).
+ * Solves sharp multi-turn endgames provably with 2v2 team minimax, bitmask move caching,
+ * TT PV-move ordering, forced-pass depth extension, memoized leaf evaluation blending
+ * DanZero-v6's distilled 4-hand CTDE neural world critic (`predictWorldValue`) with
+ * cached full-world partition evaluation, and fair rollover node budgeting.
  */
 function solveEndgameAlphaBetaPIMC(
   input: SolvePositionInput,
   candidateCombos: (Combo | null)[],
   crnDeals: [Card[], Card[], Card[], Card[]][],
   maxDepth: number,
-  worldNodeBudget: number
+  worldNodeBudget: number,
+  net: GuanDanNeuralNet,
+  leafNeuralWeight: number,
+  maxNeuralLeavesPerWorld: number
 ): { results: EndgameABResult[]; totalNodes: number } {
   const rules = input.rules ?? PAGAT_MAIN_RULES;
   const level = input.level;
@@ -2258,6 +2497,8 @@ function solveEndgameAlphaBetaPIMC(
   const myTeam = seatTeam(mySeat);
   const numWorlds = crnDeals.length;
   const numCands = candidateCombos.length;
+  const useNeuralWorldLeaf =
+    leafNeuralWeight > 0 && maxNeuralLeavesPerWorld > 0 && net.hasWorldValueHead;
 
   const payoffSum = new Float64Array(numCands);
   const winCnt = new Int32Array(numCands);
@@ -2267,6 +2508,18 @@ function solveEndgameAlphaBetaPIMC(
   const exactCnt = new Int32Array(numCands);
   const depthSum = new Float64Array(numCands);
   let grandTotalNodes = 0;
+
+  // Reusable zero-allocation scratch buffers across all leaf evaluations
+  const leafEffBuf = new Float64Array(4);
+  const worldFeatBuf = useNeuralWorldLeaf ? new Float32Array(ORACLE_DIM) : null;
+  const leafHandsBuf: [Card[], Card[], Card[], Card[]] = [[], [], [], []];
+  const leafPartsBuf: [HandPartition | null, HandPartition | null, HandPartition | null, HandPartition | null] = [
+    null,
+    null,
+    null,
+    null,
+  ];
+  const leafFoBuf: Seat[] = [];
 
   // Tight root alpha-beta bounds when 1st finisher is already locked in
   const rootInitAlpha =
@@ -2306,7 +2559,7 @@ function solveEndgameAlphaBetaPIMC(
       initMasks[s] = h.length > 0 ? (1 << h.length) - 1 : 0;
     }
 
-    // Per-world caches: (seat, mask) -> all legal lead combos, and (seat, mask) -> HandPartition
+    // Per-world caches: (seat, mask) -> legal lead combos, (seat, mask) -> partition+bombPower, leafKey -> leafVal
     const moveCache: [
       Map<number, EndgameCachedMove[]>,
       Map<number, EndgameCachedMove[]>,
@@ -2314,20 +2567,24 @@ function solveEndgameAlphaBetaPIMC(
       Map<number, EndgameCachedMove[]>
     ] = [new Map(), new Map(), new Map(), new Map()];
     const partCache: [
-      Map<number, HandPartition>,
-      Map<number, HandPartition>,
-      Map<number, HandPartition>,
-      Map<number, HandPartition>
+      Map<number, EndgamePartCacheEntry>,
+      Map<number, EndgamePartCacheEntry>,
+      Map<number, EndgamePartCacheEntry>,
+      Map<number, EndgamePartCacheEntry>
     ] = [new Map(), new Map(), new Map(), new Map()];
 
     const tt = new Map<string, EndgameTTEntry>();
+    const leafCache = new Map<string, number>();
+    let neuralLeavesUsed = 0;
+    let allowNeuralLeaf = false;
 
-    const getPartition = (seat: Seat, mask: number): HandPartition => {
-      let p = partCache[seat].get(mask);
-      if (p) return p;
-      p = partitionHand(cardsFromMask(baseHands[seat], mask), level, rules, true);
-      partCache[seat].set(mask, p);
-      return p;
+    const getPartEntry = (seat: Seat, mask: number): EndgamePartCacheEntry => {
+      let entry = partCache[seat].get(mask);
+      if (entry) return entry;
+      const part = partitionHand(cardsFromMask(baseHands[seat], mask), level, rules, true);
+      entry = { part, bombPower: computePartitionBombStats(part).bombPower };
+      partCache[seat].set(mask, entry);
+      return entry;
     };
 
     const getAllSeatMoves = (seat: Seat, mask: number): EndgameCachedMove[] => {
@@ -2376,8 +2633,7 @@ function solveEndgameAlphaBetaPIMC(
       return out;
     };
 
-    /** Static endgame leaf evaluator strictly inside [-2.85, +2.85] respecting locked 1st-place bounds */
-    const evaluateLeaf = (
+    const buildStateKey = (
       m0: number,
       m1: number,
       m2: number,
@@ -2387,51 +2643,154 @@ function solveEndgameAlphaBetaPIMC(
       lastComboSeat: Seat | null,
       fo0: number,
       fo1: number
+    ): string => {
+      const fCode = fo0 + fo1 * 5;
+      const meta = (turn << 8) | ((lastComboSeat ?? 4) << 5) | fCode;
+      const comboCode =
+        lastCombo === null
+          ? 0
+          : (COMBO_TYPE_CODE[lastCombo.type] << 9) |
+            (lastCombo.primaryRank << 4) |
+            lastCombo.bombTier;
+      return `${m0},${m1},${m2},${m3}|${meta}|${comboCode}`;
+    };
+
+    /**
+     * Memoized hybrid endgame leaf evaluator combining DanZero-v6's fast 4-hand distilled CTDE
+     * world critic (`predictWorldValue`, ~46 us/call) with full-world cached partition evaluation,
+     * strictly respecting locked 1st-finisher bounds and Win-First terminal margins.
+     */
+    const evaluateLeaf = (
+      m0: number,
+      m1: number,
+      m2: number,
+      m3: number,
+      turn: Seat,
+      lastCombo: Combo | null,
+      lastComboSeat: Seat | null,
+      fo0: number,
+      fo1: number,
+      stateKey?: string
     ): number => {
-      const ms: [number, number, number, number] = [m0, m1, m2, m3];
-      const eff = new Float64Array(4);
-      for (let s = 0 as Seat; s < 4; s = (s + 1) as Seat) {
-        if (ms[s] === 0) {
-          eff[s] = -10;
-          continue;
-        }
-        const p = getPartition(s, ms[s]);
-        const bp = computePartitionBombStats(p).bombPower;
-        const hasLead = lastCombo === null && turn === s ? 0.65 : 0;
-        const holdsTrick = lastCombo !== null && lastComboSeat === s ? 0.25 : 0;
-        eff[s] = p.turns - hasLead - holdsTrick - bp * 0.38 - p.controlCount * 0.14;
+      const lKey =
+        stateKey ??
+        buildStateKey(m0, m1, m2, m3, turn, lastCombo, lastComboSeat, fo0, fo1);
+      if (allowNeuralLeaf) {
+        const cachedLeaf = leafCache.get(lKey);
+        if (cachedLeaf !== undefined) return cachedLeaf;
       }
 
+      const ms0 = m0;
+      const ms1 = m1;
+      const ms2 = m2;
+      const ms3 = m3;
+      const msArr = [ms0, ms1, ms2, ms3];
+      const trickBonus = lastCombo !== null && lastCombo.bombTier > 0 ? 0.38 : 0.25;
+
+      for (let s = 0 as Seat; s < 4; s = (s + 1) as Seat) {
+        const mask = msArr[s];
+        if (mask === 0) {
+          leafEffBuf[s] = -10;
+          leafPartsBuf[s] = null;
+          continue;
+        }
+        const pe = getPartEntry(s, mask);
+        const p = pe.part;
+        leafPartsBuf[s] = p;
+        const hasLead = lastCombo === null && turn === s ? 0.65 : 0;
+        const holdsTrick = lastCombo !== null && lastComboSeat === s ? trickBonus : 0;
+        leafEffBuf[s] = p.turns - hasLead - holdsTrick - pe.bombPower * 0.38 - p.controlCount * 0.14;
+      }
+
+      let partVal: number;
       if (fo0 < 4) {
         const firstSeat = fo0 as Seat;
         const firstTeam = seatTeam(firstSeat);
         const firstPartner = partnerSeat(firstSeat);
         if (fo1 < 4) {
-          const otherRem = (ms[nextSeatCCW(firstSeat)] > 0
+          const otherRem = (msArr[nextSeatCCW(firstSeat)] > 0
             ? nextSeatCCW(firstSeat)
             : prevSeatCCW(firstSeat)) as Seat;
-          const pBeats = 1 / (1 + Math.exp(-(eff[otherRem] - eff[firstPartner]) * 1.35));
+          const pBeats = 1 / (1 + Math.exp(-(leafEffBuf[otherRem] - leafEffBuf[firstPartner]) * 1.35));
           const mag = clamp(2.22 + 0.56 * pBeats, 2.22, 2.78);
-          return firstTeam === myTeam ? mag : -mag;
+          partVal = firstTeam === myTeam ? mag : -mag;
+        } else {
+          const o1 = nextSeatCCW(firstSeat);
+          const o2 = prevSeatCCW(firstSeat);
+          const beats1 = 1 / (1 + Math.exp(-(leafEffBuf[o1] - leafEffBuf[firstPartner]) * 1.35));
+          const beats2 = 1 / (1 + Math.exp(-(leafEffBuf[o2] - leafEffBuf[firstPartner]) * 1.35));
+          const mag = clamp(2.22 + 0.68 * (beats1 + beats2), 2.22, 3.56);
+          partVal = firstTeam === myTeam ? mag : -mag;
         }
-        const o1 = nextSeatCCW(firstSeat);
-        const o2 = prevSeatCCW(firstSeat);
-        const beats1 = 1 / (1 + Math.exp(-(eff[o1] - eff[firstPartner]) * 1.35));
-        const beats2 = 1 / (1 + Math.exp(-(eff[o2] - eff[firstPartner]) * 1.35));
-        const mag = clamp(2.22 + 0.68 * (beats1 + beats2), 2.22, 3.56);
-        return firstTeam === myTeam ? mag : -mag;
+      } else {
+        const my0 = myTeam === 0 ? 0 : 1;
+        const my1 = myTeam === 0 ? 2 : 3;
+        const op0 = myTeam === 0 ? 1 : 0;
+        const op1 = myTeam === 0 ? 3 : 2;
+        const myFast = Math.min(leafEffBuf[my0], leafEffBuf[my1]);
+        const mySlow = Math.max(leafEffBuf[my0], leafEffBuf[my1]);
+        const opFast = Math.min(leafEffBuf[op0], leafEffBuf[op1]);
+        const opSlow = Math.max(leafEffBuf[op0], leafEffBuf[op1]);
+        const diff = (opFast - myFast) * 1.15 + (opSlow - mySlow) * 0.45;
+        partVal = 3.35 * Math.tanh(diff * 0.52);
       }
 
-      const my0 = myTeam === 0 ? 0 : 1;
-      const my1 = myTeam === 0 ? 2 : 3;
-      const op0 = myTeam === 0 ? 1 : 0;
-      const op1 = myTeam === 0 ? 3 : 2;
-      const myFast = Math.min(eff[my0], eff[my1]);
-      const mySlow = Math.max(eff[my0], eff[my1]);
-      const opFast = Math.min(eff[op0], eff[op1]);
-      const opSlow = Math.max(eff[op0], eff[op1]);
-      const diff = (opFast - myFast) * 1.15 + (opSlow - mySlow) * 0.45;
-      return 3.35 * Math.tanh(diff * 0.52);
+      let finalVal = partVal;
+      if (allowNeuralLeaf && useNeuralWorldLeaf && neuralLeavesUsed < maxNeuralLeavesPerWorld) {
+        cardsFromMaskInto(baseHands[0], ms0, leafHandsBuf[0]);
+        cardsFromMaskInto(baseHands[1], ms1, leafHandsBuf[1]);
+        cardsFromMaskInto(baseHands[2], ms2, leafHandsBuf[2]);
+        cardsFromMaskInto(baseHands[3], ms3, leafHandsBuf[3]);
+        leafFoBuf.length = 0;
+        if (fo0 < 4) {
+          leafFoBuf.push(fo0 as Seat);
+          if (fo1 < 4) leafFoBuf.push(fo1 as Seat);
+        }
+        const liveCards =
+          leafHandsBuf[0].length +
+          leafHandsBuf[1].length +
+          leafHandsBuf[2].length +
+          leafHandsBuf[3].length;
+        extractWorldStateFeatures(
+          {
+            evalSeat: turn,
+            hands: leafHandsBuf,
+            level,
+            currentTurn: turn,
+            lastCombo,
+            lastComboSeat,
+            playedCardsCount: Math.max(0, 108 - liveCards),
+            finishOrder: leafFoBuf,
+            rules,
+            partitions: leafPartsBuf,
+          },
+          worldFeatBuf!
+        );
+        const rawWorldV = net.predictWorldValue(worldFeatBuf!);
+        if (rawWorldV !== null) {
+          neuralLeavesUsed++;
+          // Map Win-First [+4.0, +3.0, +2.5, -2.5, -3.0, -4.0] -> α–β [±3.6, ±2.8, ±2.2] via 0.9x
+          const teamWorldV = (seatTeam(turn) === myTeam ? rawWorldV : -rawWorldV) * 0.9;
+          let nnVal: number;
+          if (fo0 < 4) {
+            const firstTeam = seatTeam(fo0 as Seat);
+            const lo = 2.22;
+            const hi = fo1 < 4 ? 2.78 : 3.56;
+            nnVal =
+              firstTeam === myTeam
+                ? clamp(teamWorldV, lo, hi)
+                : clamp(teamWorldV, -hi, -lo);
+          } else {
+            nnVal = clamp(teamWorldV, -3.52, 3.52);
+          }
+          finalVal = leafNeuralWeight * nnVal + (1 - leafNeuralWeight) * partVal;
+        }
+      }
+
+      if (allowNeuralLeaf) {
+        leafCache.set(lKey, finalVal);
+      }
+      return finalVal;
     };
 
     /** Advance state after `turn` executes `move` (or PASS if `move === null`) */
@@ -2621,23 +2980,19 @@ function solveEndgameAlphaBetaPIMC(
         budgetAborted = true;
         return 0;
       }
+      const ttKey = buildStateKey(m0, m1, m2, m3, turn, lastCombo, lastComboSeat, fo0, fo1);
       if (depth <= 0 || ply >= MAX_TOTAL_PLIES) {
         hitDepthLimit = true;
-        return evaluateLeaf(m0, m1, m2, m3, turn, lastCombo, lastComboSeat, fo0, fo1);
+        return evaluateLeaf(m0, m1, m2, m3, turn, lastCombo, lastComboSeat, fo0, fo1, ttKey);
       }
 
       worldNodesUsed++;
 
-      const fCode = fo0 + fo1 * 5;
-      const comboSig =
-        lastCombo === null
-          ? ''
-          : `${lastCombo.type}:${lastCombo.primaryRank}:${lastCombo.bombTier}`;
-      const ttKey = `${m0},${m1},${m2},${m3}|${turn}|${lastComboSeat ?? -1}|${comboSig}|${fCode}`;
       const origAlpha = alpha;
       const origBeta = beta;
 
       const entry = tt.get(ttKey);
+      const ttBestMask = entry ? entry.bestMoveMask : 0;
       if (entry && entry.depth >= depth) {
         if (entry.depth < EXACT_TT_DEPTH) {
           hitDepthLimit = true;
@@ -2839,12 +3194,27 @@ function solveEndgameAlphaBetaPIMC(
         for (let i = 0; i < actionList.length; i++) actionList[i] = scored[i].mv;
       }
 
+      // Promote TT PV / cutoff move to index 0 for rapid iterative-deepening alpha-beta cutoffs
+      if (ttBestMask !== 0 && actionList.length > 1) {
+        for (let i = 1; i < actionList.length; i++) {
+          const mv = actionList[i];
+          const mvMask = mv === null ? -1 : mv.moveMask;
+          if (mvMask === ttBestMask) {
+            for (let j = i; j > 0; j--) actionList[j] = actionList[j - 1];
+            actionList[0] = mv;
+            break;
+          }
+        }
+      }
+
       const nextDepth = actionList.length === 1 ? depth : depth - 1;
       const prevHitDepth = hitDepthLimit;
       hitDepthLimit = false;
 
       let bestVal = isMax ? -Infinity : Infinity;
+      let bestMoveMask = 0;
       for (let i = 0; i < actionList.length; i++) {
+        const curMove = actionList[i];
         const ns = stepState(
           m0,
           m1,
@@ -2856,7 +3226,7 @@ function solveEndgameAlphaBetaPIMC(
           consecutivePasses,
           fo0,
           fo1,
-          actionList[i]
+          curMove
         );
         const val = ns.terminal
           ? ns.payoff + (ns.payoff >= 3.5 ? 0.003 * (MAX_TOTAL_PLIES - ply) : 0)
@@ -2883,11 +3253,17 @@ function solveEndgameAlphaBetaPIMC(
         }
 
         if (isMax) {
-          if (val > bestVal) bestVal = val;
+          if (val > bestVal) {
+            bestVal = val;
+            bestMoveMask = curMove === null ? -1 : curMove.moveMask;
+          }
           if (bestVal > alpha) alpha = bestVal;
           if (alpha >= beta) break;
         } else {
-          if (val < bestVal) bestVal = val;
+          if (val < bestVal) {
+            bestVal = val;
+            bestMoveMask = curMove === null ? -1 : curMove.moveMask;
+          }
           if (bestVal < beta) beta = bestVal;
           if (alpha >= beta) break;
         }
@@ -2904,7 +3280,12 @@ function solveEndgameAlphaBetaPIMC(
       const storedDepth = subtreeExact ? EXACT_TT_DEPTH : depth;
       const prev = tt.get(ttKey);
       if (!prev || storedDepth >= prev.depth) {
-        tt.set(ttKey, { depth: storedDepth, value: bestVal, flag });
+        tt.set(ttKey, {
+          depth: storedDepth,
+          value: bestVal,
+          flag,
+          bestMoveMask: bestMoveMask !== 0 ? bestMoveMask : prev?.bestMoveMask ?? 0,
+        });
       }
 
       return bestVal;
@@ -2961,6 +3342,7 @@ function solveEndgameAlphaBetaPIMC(
         completedDepth = maxDepth;
       } else {
         // Fallback static eval in case even depth-2 somehow exceeds budget
+        allowNeuralLeaf = false;
         val = evaluateLeaf(
           ns.m0,
           ns.m1,
@@ -2976,6 +3358,8 @@ function solveEndgameAlphaBetaPIMC(
         for (let di = 0; di < idDepths.length; di++) {
           const d = idDepths[di];
           if (di > 0 && worldNodesUsed >= baseCap) break;
+          // Skip neural leaf evaluations during shallow d=2 warmup so deep passes (d>=4) get 100% of neural leaf budget
+          allowNeuralLeaf = di > 0 || idDepths.length === 1;
           // Guarantee depth-2 completes so every candidate gets a balanced 2-ply minimax check
           candNodeCap = di === 0 ? Math.max(baseCap, worldNodesUsed + 80) : baseCap;
           budgetAborted = false;
@@ -3461,6 +3845,11 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
   const topKForRollouts = input.topKForRollouts ?? 6;
   const headless = input.headless === true && input.userCandidate === undefined;
   const searchMode = input.searchMode ?? 'none';
+  const pureNeural = input.pureNeural === true;
+  const priorScale = input.priorScale ?? 0.12;
+  const endgameSoftScale = input.endgameSoftScale ?? priorScale;
+  const leafNeuralWeight = input.leafNeuralWeight ?? (net.hasWorldValueHead ? 0.35 : 0);
+  const maxNeuralLeavesPerWorld = input.maxNeuralLeavesPerWorld ?? 60;
 
   const beforePartition = partitionHand(input.hand, input.level, rules, headless);
   const legalMoves = generateLegalMoves(input.hand, input.lastCombo, input.level, rules);
@@ -3568,33 +3957,42 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
       tags = exp.tags;
     }
 
-    const tacticalAdj = grandmasterTacticalAdjustment(
-      ctx,
-      combo,
-      beforePartition,
-      postPart,
-      seatBeliefs,
-      partnerSignal
-    );
+    let tacticalAdj = 0;
     let exactEndgameAdj = 0;
-    if (endgameCtx) {
-      const egRes = endgameExactCheck(
-        input,
+    if (pureNeural) {
+      if (combo !== null && combo.cards.length === input.hand.length) {
+        tacticalAdj = 4.6;
+      }
+    } else {
+      tacticalAdj = grandmasterTacticalAdjustment(
+        ctx,
         combo,
-        remCards,
         beforePartition,
         postPart,
-        endgameCtx,
         seatBeliefs,
-        rules
+        partnerSignal,
+        priorScale
       );
-      exactEndgameAdj = egRes.adj;
-      if (!headless) {
-        for (const t of egRes.extraTags) {
-          if (!tags.includes(t)) tags.unshift(t);
-        }
-        if (egRes.extraReason) {
-          reasoning.unshift(egRes.extraReason);
+      if (endgameCtx) {
+        const egRes = endgameExactCheck(
+          input,
+          combo,
+          remCards,
+          beforePartition,
+          postPart,
+          endgameCtx,
+          seatBeliefs,
+          rules,
+          endgameSoftScale
+        );
+        exactEndgameAdj = egRes.adj;
+        if (!headless) {
+          for (const t of egRes.extraTags) {
+            if (!tags.includes(t)) tags.unshift(t);
+          }
+          if (egRes.extraReason) {
+            reasoning.unshift(egRes.extraReason);
+          }
         }
       }
     }
@@ -3757,7 +4155,10 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
       rootCombos,
       abDeals,
       maxDepth,
-      worldNodeBudget
+      worldNodeBudget,
+      net,
+      leafNeuralWeight,
+      maxNeuralLeavesPerWorld
     );
     rolloutsExecuted += numWorlds * searchIndices.length;
 
@@ -4015,11 +4416,21 @@ export function solvePosition(input: SolvePositionInput): SolverResponse {
         beforePartition,
         postPart,
         seatBeliefs,
-        partnerSignal
+        partnerSignal,
+        priorScale
       );
       const egAdj = endgameCtx
-        ? endgameExactCheck(input, uc, remCards, beforePartition, postPart, endgameCtx, seatBeliefs, rules)
-            .adj
+        ? endgameExactCheck(
+            input,
+            uc,
+            remCards,
+            beforePartition,
+            postPart,
+            endgameCtx,
+            seatBeliefs,
+            rules,
+            endgameSoftScale
+          ).adj
         : 0;
       const customGain = softClamp4(pred.expectedLevelGain + adj + egAdj);
       const calW = calibratedWinProbFromQ(customGain);

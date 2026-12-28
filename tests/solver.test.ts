@@ -6,10 +6,12 @@ import { PAGAT_MAIN_RULES } from '../shared/types.js';
 import { parseCardTokens } from '../shared/rules.js';
 import { canBeat, classifyCards } from '../shared/combinations.js';
 import { ModelWeightsFile } from '../shared/ml/neuralNet.js';
+import { extractWorldStateFeatures, ORACLE_DIM } from '../shared/ml/features.js';
 import {
   chooseBotMove,
   computeUnseenSummary,
   estimateLiveWinProbNS,
+  getNeuralNet,
   recommendTributeReturn,
   setNeuralNetWeights,
   solvePosition,
@@ -17,20 +19,43 @@ import {
 
 const weightsPath = path.resolve(process.cwd(), 'shared/ml/weights.json');
 
-describe('PyTorch DanZero-v5 ML Solver, Card Counter & Move Grader', () => {
-  it('loads trained 192D Cross-Action PyTorch weights, evaluates moves, and grades user candidate plays', () => {
+describe('PyTorch DanZero-v6 ML Solver, Card Counter & Move Grader', () => {
+  it('loads trained 224D Multi-Head Attention PyTorch weights, evaluates moves, and grades user candidate plays', () => {
     expect(fs.existsSync(weightsPath)).toBe(true);
     const weights = JSON.parse(fs.readFileSync(weightsPath, 'utf-8')) as ModelWeightsFile;
-    expect(weights.version).toBe('5.0.0');
-    expect(weights.inputDim).toBe(192);
-    expect(weights.trainedEpisodes).toBeGreaterThanOrEqual(80000);
-    expect(weights.benchmark.winRateVsGreedy).toBeGreaterThanOrEqual(0.985);
-    expect(weights.benchmark.winRateVsHeuristic).toBeGreaterThanOrEqual(0.70);
+    expect(weights.version).toBe('6.0.0');
+    expect(weights.inputDim).toBe(224);
+    expect(weights.trainedEpisodes).toBeGreaterThanOrEqual(400000);
+    expect(weights.benchmark.winRateVsGreedy).toBeGreaterThanOrEqual(0.99);
+    expect(weights.benchmark.winRateVsHeuristic).toBeGreaterThanOrEqual(0.78);
+    expect(weights.benchmark.winRateVsV5 ?? 0).toBeGreaterThanOrEqual(0.55);
 
-    setNeuralNetWeights(weights);
+    const net = setNeuralNetWeights(weights);
+    expect(net.hasCrossActionContext).toBe(true);
+    expect(net.hasMultiHeadAttention).toBe(true);
+    expect(net.hasWorldValueHead).toBe(true);
 
     const state = createMatch(PAGAT_MAIN_RULES, () => 0.37);
     const seat = state.currentTurn;
+
+    // Verify zero-alloc 4-hand determinized world leaf critic works cleanly in [-4, 4]
+    const worldBuf = new Float32Array(ORACLE_DIM);
+    extractWorldStateFeatures(
+      {
+        evalSeat: seat,
+        hands: state.hands,
+        level: state.currentLevel,
+        currentTurn: seat,
+        lastCombo: null,
+        lastComboSeat: null,
+        finishOrder: [],
+      },
+      worldBuf
+    );
+    const wv = getNeuralNet().predictWorldValue(worldBuf);
+    expect(wv).not.toBeNull();
+    expect(wv!).toBeGreaterThanOrEqual(-4);
+    expect(wv!).toBeLessThanOrEqual(4);
 
     // First solve without candidate to grab a legal play
     const baseSolved = solvePosition({

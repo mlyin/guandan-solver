@@ -2,39 +2,15 @@ import React, { useEffect, useState } from 'react';
 import { Award, BookOpen, Cpu, ExternalLink, PlayCircle, ShieldCheck, TrendingUp } from 'lucide-react';
 import { LevelRank } from '@shared/types';
 import { formatRank, rankFromLevelOrder } from '@shared/rules';
-import { EXPLAINER_VIDEO_URL, getLocalModelInfo, IS_STATIC_DEMO } from '../lib/staticEngine';
-
-interface ModelInfoResponse {
-  version: string;
-  architecture: string;
-  inputDim: number;
-  hiddenDim: number;
-  trainedEpisodes: number;
-  trainingSamples: number;
-  trainedAt: string;
-  benchmark: {
-    gamesPlayed: number;
-    winRateVsGreedy: number;
-    winRateVsHeuristic: number;
-    avgLevelGainVsHeuristic: number;
-    doubleWinRateVsHeuristic: number;
-    winRateVsV3?: number;
-    avgLevelGainVsV3?: number;
-    winRateVsV4?: number;
-    avgLevelGainVsV4?: number;
-    winRateVsMaster?: number;
-    avgLevelGainVsMaster?: number;
-    gamesVsMaster?: number;
-    eloGainVsMaster?: number;
-  };
-  trainingHistory: {
-    episode: number;
-    valueLoss: number;
-    outcomeLoss: number;
-    winRateVsHeuristic: number;
-    avgLevelGainVsHeuristic: number;
-  }[];
-}
+import {
+  ClientModelInfo,
+  EXPLAINER_VIDEO_URL,
+  fetchClientModelInfo,
+  getCachedModelInfo,
+  getModelDisplayName,
+  getModelMajorVersion,
+  getShortArchTag,
+} from '../lib/staticEngine';
 
 const LEVELS: LevelRank[] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 
@@ -52,22 +28,66 @@ const BOMB_LADDER = [
 
 export const RulesAndModelLab: React.FC = () => {
   const [previewLevel, setPreviewLevel] = useState<LevelRank>(8);
-  const [modelInfo, setModelInfo] = useState<ModelInfoResponse | null>(null);
+  const [modelInfo, setModelInfo] = useState<ClientModelInfo | null>(() => getCachedModelInfo());
 
   useEffect(() => {
-    if (IS_STATIC_DEMO) {
-      getLocalModelInfo()
-        .then((data) => setModelInfo(data))
-        .catch(() => {});
-      return;
-    }
-    fetch('/api/model-info')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => data && setModelInfo(data))
-      .catch(() => {});
+    let active = true;
+    fetchClientModelInfo().then((data) => {
+      if (active && data) setModelInfo(data);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const orderedRanks = Array.from({ length: 15 }, (_, i) => rankFromLevelOrder(16 - i, previewLevel));
+  const modelName = modelInfo ? getModelDisplayName(modelInfo) : 'DanZero';
+  const modelMajor = getModelMajorVersion(modelInfo);
+  const archTag = getShortArchTag(modelInfo);
+
+  // Derive Master gate and Raw-Net vs prior-generation metrics dynamically for v4/v5/v6
+  const bench = modelInfo?.benchmark;
+  const masterGate = bench
+    ? typeof bench.winRateVsV5Master === 'number'
+      ? {
+          opponent: 'Frozen v5 Master',
+          wr: bench.winRateVsV5Master,
+          games: bench.gamesVsV5Master ?? bench.gamesVsMaster ?? 100000,
+          elo: bench.eloGainVsV5Master ?? bench.eloGainVsMaster,
+          avgGain: bench.avgLevelGainVsV5Master ?? bench.avgLevelGainVsMaster,
+        }
+      : typeof bench.winRateVsMaster === 'number'
+      ? {
+          opponent: modelMajor >= 6 ? 'Frozen v5 Master' : 'Frozen v4 Master',
+          wr: bench.winRateVsMaster,
+          games: bench.gamesVsMaster ?? 100000,
+          elo: bench.eloGainVsMaster,
+          avgGain: bench.avgLevelGainVsMaster,
+        }
+      : null
+    : null;
+
+  const rawPriorGen = bench
+    ? typeof bench.winRateVsV5 === 'number'
+      ? {
+          label: `Raw Net vs Frozen v5${bench.gamesVsV5 ? ` (${bench.gamesVsV5.toLocaleString()}g)` : ''}`,
+          wr: bench.winRateVsV5,
+          avgGain: bench.avgLevelGainVsV5,
+        }
+      : typeof bench.winRateVsV4 === 'number'
+      ? {
+          label: `Raw Net vs Frozen v4${bench.gamesVsV4 ? ` (${bench.gamesVsV4.toLocaleString()}g)` : ' (1,000g)'}`,
+          wr: bench.winRateVsV4,
+          avgGain: bench.avgLevelGainVsV4,
+        }
+      : typeof bench.winRateVsV3 === 'number'
+      ? {
+          label: 'Raw Net vs Frozen v3',
+          wr: bench.winRateVsV3,
+          avgGain: bench.avgLevelGainVsV3,
+        }
+      : null
+    : null;
 
   return (
     <div className="max-w-6xl mx-auto space-y-6">
@@ -113,40 +133,54 @@ export const RulesAndModelLab: React.FC = () => {
               Trained Machine Learning Engine
             </div>
             <h2 className="font-display text-2xl font-bold text-amber-100 mt-0.5">
-              DanZero-v5 PyTorch RL Model Lab
+              {modelName} PyTorch RL Model Lab
             </h2>
             <p className="text-xs text-stone-300 mt-1">
-              Trained via Large-Scale PyTorch CTDE Self-Play League Deep Reinforcement Learning (192D level-invariant features with combo inventory, 4-to-SF draws, bomb-tier, seat-order blocking &amp; pass-history beliefs + 766,344-parameter Cross-Action Set-Context ResNet trained with a 512-wide PerfectDou 4-hand Oracle Critic, 4-way CRN counterfactual action-contrast, and Win-First payoff shaping) paired with Bayesian Belief sampling, calibrated tactical invariants &amp; an expanded Win-First exact PIMC &alpha;&ndash;&beta; endgame solver.
+              {modelInfo ? (
+                <>
+                  Live weights: <strong className="text-cyan-200">{modelInfo.architecture}</strong>.
+                  Trained via Large-Scale PyTorch CTDE Self-Play League Deep Reinforcement Learning (
+                  {modelInfo.inputDim}D level-invariant state-action features, PerfectDou 4-hand
+                  Oracle Critic, counterfactual action-contrast &amp; Win-First payoff shaping)
+                  paired with Bayesian belief sampling, calibrated tactical invariants &amp; an
+                  exact Win-First PIMC &alpha;&ndash;&beta; endgame solver.
+                </>
+              ) : (
+                'Loading live PyTorch RL model metadata...'
+              )}
             </p>
           </div>
           {modelInfo && (
             <span className="px-3 py-1 rounded-full bg-cyan-500/15 border border-cyan-400/35 font-mono text-xs text-cyan-200">
-              v{modelInfo.version} · {modelInfo.inputDim}D → {modelInfo.hiddenDim}H CtxResNet
+              v{modelInfo.version} · {modelInfo.inputDim}D → {modelInfo.hiddenDim}H {archTag}
             </span>
           )}
         </div>
 
-        {modelInfo ? (
+        {modelInfo && bench ? (
           <>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="rounded-xl bg-jade-950/75 border border-white/10 p-4">
                 <div className="text-2xl font-mono font-extrabold text-emerald-300">
-                  {(modelInfo.benchmark.winRateVsGreedy * 100).toFixed(1)}%
+                  {(bench.winRateVsGreedy * 100).toFixed(1)}%
                 </div>
                 <div className="text-xs text-stone-300 mt-0.5">Win Rate vs Greedy AI</div>
                 <div className="text-[10px] text-stone-400">
-                  400 duplicate games · +3.86 lv
+                  {(bench.gamesVsGreedy ?? 400).toLocaleString()} duplicate games
+                  {typeof bench.avgLevelGainVsGreedy === 'number'
+                    ? ` · ${bench.avgLevelGainVsGreedy >= 0 ? '+' : ''}${bench.avgLevelGainVsGreedy.toFixed(2)} lv`
+                    : ''}
                 </div>
               </div>
               <div className="rounded-xl bg-jade-950/75 border border-white/10 p-4">
                 <div className="text-2xl font-mono font-extrabold text-amber-300">
-                  {(modelInfo.benchmark.winRateVsHeuristic * 100).toFixed(1)}%
+                  {(bench.winRateVsHeuristic * 100).toFixed(1)}%
                 </div>
                 <div className="text-xs text-stone-300 mt-0.5">Win Rate vs Heuristic AI</div>
                 <div className="text-[10px] text-stone-400">
-                  {modelInfo.benchmark.gamesPlayed} duplicate games · Avg Gain:{' '}
-                  {modelInfo.benchmark.avgLevelGainVsHeuristic >= 0 ? '+' : ''}
-                  {modelInfo.benchmark.avgLevelGainVsHeuristic.toFixed(2)}
+                  {bench.gamesPlayed.toLocaleString()} duplicate games · Avg Gain:{' '}
+                  {bench.avgLevelGainVsHeuristic >= 0 ? '+' : ''}
+                  {bench.avgLevelGainVsHeuristic.toFixed(2)} lv
                 </div>
               </div>
               <div className="rounded-xl bg-jade-950/75 border border-white/10 p-4">
@@ -160,81 +194,107 @@ export const RulesAndModelLab: React.FC = () => {
               </div>
               <div className="rounded-xl bg-jade-950/75 border border-white/10 p-4">
                 <div className="text-2xl font-mono font-extrabold text-purple-300">
-                  {(modelInfo.benchmark.doubleWinRateVsHeuristic * 100).toFixed(1)}%
+                  {(bench.doubleWinRateVsHeuristic * 100).toFixed(1)}%
                 </div>
                 <div className="text-xs text-stone-300 mt-0.5">1-2 Double Win Rate</div>
                 <div className="text-[10px] text-stone-400">
-                  vs Strong Heuristic ({modelInfo.benchmark.gamesPlayed}g)
+                  vs Strong Heuristic ({bench.gamesPlayed.toLocaleString()}g)
                 </div>
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-              {typeof modelInfo.benchmark.winRateVsMaster === 'number' ? (
+              {masterGate && (
                 <div className="rounded-xl bg-jade-950/60 border border-emerald-400/30 px-3.5 py-2.5 flex items-center justify-between gap-2">
                   <span className="text-stone-300">
-                    vs Frozen v4 Master ({((modelInfo.benchmark.gamesVsMaster ?? 100000) / 1000).toFixed(0)}k dup)
+                    vs {masterGate.opponent} ({Math.round(masterGate.games / 1000)}k dup)
                   </span>
                   <span className="font-mono font-bold text-emerald-300">
-                    {(modelInfo.benchmark.winRateVsMaster * 100).toFixed(2)}% WR (+
-                    {modelInfo.benchmark.eloGainVsMaster ?? 56.9} Elo)
+                    {(masterGate.wr * 100).toFixed(2)}% WR
+                    {typeof masterGate.elo === 'number'
+                      ? ` (${masterGate.elo >= 0 ? '+' : ''}${masterGate.elo.toFixed(1)} Elo)`
+                      : typeof masterGate.avgGain === 'number'
+                      ? ` (${masterGate.avgGain >= 0 ? '+' : ''}${masterGate.avgGain.toFixed(2)} lv)`
+                      : ''}
                   </span>
                 </div>
-              ) : null}
-              {typeof modelInfo.benchmark.winRateVsV4 === 'number' && (
+              )}
+              {rawPriorGen && (
                 <div className="rounded-xl bg-jade-950/60 border border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2">
-                  <span className="text-stone-300">Raw Net vs Frozen v4 (1,000g)</span>
+                  <span className="text-stone-300">{rawPriorGen.label}</span>
                   <span className="font-mono font-bold text-cyan-300">
-                    {(modelInfo.benchmark.winRateVsV4 * 100).toFixed(1)}% WR
-                    {typeof modelInfo.benchmark.avgLevelGainVsV4 === 'number'
-                      ? ` (${modelInfo.benchmark.avgLevelGainVsV4 >= 0 ? '+' : ''}${modelInfo.benchmark.avgLevelGainVsV4.toFixed(2)} lv)`
+                    {(rawPriorGen.wr * 100).toFixed(1)}% WR
+                    {typeof rawPriorGen.avgGain === 'number'
+                      ? ` (${rawPriorGen.avgGain >= 0 ? '+' : ''}${rawPriorGen.avgGain.toFixed(2)} lv)`
                       : ''}
                   </span>
                 </div>
               )}
               <div className="rounded-xl bg-jade-950/60 border border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2">
-                <span className="text-stone-300">500-Game Audit · 92 Tests</span>
+                <span className="text-stone-300">
+                  {(bench.auditGames ?? 500).toLocaleString()}-Game Blunder Audit
+                </span>
                 <span className="font-mono font-bold text-amber-300">
-                  0 Blunders · 9.3ms
+                  {bench.auditBlunders ?? 0} Blunders ·{' '}
+                  {typeof bench.avgComputeMs === 'number'
+                    ? `${bench.avgComputeMs.toFixed(1)}ms`
+                    : `${modelInfo.inputDim}D→${modelInfo.hiddenDim}H`}
                 </span>
               </div>
             </div>
 
             {/* Training Progression Table / Visual Bars */}
-            {modelInfo.trainingHistory.length > 0 && (
-              <div className="rounded-xl bg-jade-950/70 border border-white/10 p-4 space-y-3">
-                <div className="text-xs font-bold uppercase tracking-wider text-stone-300 flex items-center gap-1.5">
-                  <TrendingUp className="w-4 h-4 text-emerald-400" />
-                  Self-Play Training Progression
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
-                  {modelInfo.trainingHistory.map((pt, i) => (
-                    <div
-                      key={i}
-                      className="rounded-lg bg-white/5 border border-white/10 p-3 text-xs space-y-1"
-                    >
-                      <div className="flex justify-between font-mono text-[11px] text-stone-400">
-                        <span>{i === 0 ? 'WarmStart' : `League ${i}`}</span>
-                        <span>{pt.episode.toLocaleString()} ep</span>
-                      </div>
-                      <div className="font-mono text-base font-bold text-amber-300">
-                        {(pt.winRateVsHeuristic * 100).toFixed(1)}% WR
-                      </div>
-                      <div className="w-full h-1.5 rounded-full bg-stone-800 overflow-hidden">
+            {modelInfo.trainingHistory.length > 0 && (() => {
+              const hist = modelInfo.trainingHistory;
+              const displayHistory =
+                hist.length <= 6
+                  ? hist
+                  : Array.from({ length: 6 }, (_, idx) =>
+                      hist[Math.round((idx * (hist.length - 1)) / 5)]
+                    );
+              return (
+                <div className="rounded-xl bg-jade-950/70 border border-white/10 p-4 space-y-3">
+                  <div className="text-xs font-bold uppercase tracking-wider text-stone-300 flex items-center gap-1.5">
+                    <TrendingUp className="w-4 h-4 text-emerald-400" />
+                    Self-Play Training Progression
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+                    {displayHistory.map((pt, i) => {
+                      const stageLabel =
+                        i === 0 && pt.episode <= 25000
+                          ? 'WarmStart'
+                          : i === displayHistory.length - 1
+                          ? 'Final'
+                          : `Stage ${i + 1}`;
+                      return (
                         <div
-                          style={{ width: `${Math.min(100, pt.winRateVsHeuristic * 100)}%` }}
-                          className="h-full bg-gradient-to-r from-emerald-500 to-amber-400"
-                        />
-                      </div>
-                      <div className="text-[10px] font-mono text-stone-400">
-                        Gain: {pt.avgLevelGainVsHeuristic >= 0 ? '+' : ''}
-                        {pt.avgLevelGainVsHeuristic.toFixed(2)} · Loss: {pt.valueLoss.toFixed(2)}
-                      </div>
-                    </div>
-                  ))}
+                          key={`${pt.episode}-${i}`}
+                          className="rounded-lg bg-white/5 border border-white/10 p-3 text-xs space-y-1"
+                        >
+                          <div className="flex justify-between font-mono text-[11px] text-stone-400">
+                            <span>{stageLabel}</span>
+                            <span>{pt.episode.toLocaleString()} ep</span>
+                          </div>
+                          <div className="font-mono text-base font-bold text-amber-300">
+                            {(pt.winRateVsHeuristic * 100).toFixed(1)}% WR
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-stone-800 overflow-hidden">
+                            <div
+                              style={{ width: `${Math.min(100, pt.winRateVsHeuristic * 100)}%` }}
+                              className="h-full bg-gradient-to-r from-emerald-500 to-amber-400"
+                            />
+                          </div>
+                          <div className="text-[10px] font-mono text-stone-400">
+                            Gain: {pt.avgLevelGainVsHeuristic >= 0 ? '+' : ''}
+                            {pt.avgLevelGainVsHeuristic.toFixed(2)} · Loss: {pt.valueLoss.toFixed(2)}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
           </>
         ) : (
           <div className="text-xs text-stone-400">Loading trained model telemetry...</div>

@@ -19,7 +19,13 @@ import {
   Seat,
 } from '@shared/types';
 import { SEAT_NAMES } from '@shared/rules';
-import { IS_STATIC_DEMO } from '../lib/staticEngine';
+import {
+  ClientModelInfo,
+  fetchClientModelInfo,
+  getCachedModelInfo,
+  getModelMajorVersion,
+  IS_STATIC_DEMO,
+} from '../lib/staticEngine';
 
 interface OpenRoomSummary {
   roomCode: string;
@@ -67,6 +73,19 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
   const [showVariants, setShowVariants] = useState(false);
   const [openRooms, setOpenRooms] = useState<OpenRoomSummary[]>([]);
   const [copied, setCopied] = useState(false);
+  const [modelInfo, setModelInfo] = useState<ClientModelInfo | null>(() => getCachedModelInfo());
+
+  useEffect(() => {
+    let active = true;
+    fetchClientModelInfo().then((info) => {
+      if (active && info) setModelInfo(info);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const modelMajor = getModelMajorVersion(modelInfo);
 
   const fetchRooms = async () => {
     if (IS_STATIC_DEMO) return;
@@ -328,8 +347,8 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                 {(
                   [
                     { id: 'casual', label: 'Casual', sub: 'Soft Neural' },
-                    { id: 'strong', label: 'Strong', sub: 'DanZero-v5 + α–β' },
-                    { id: 'master', label: 'Master', sub: 'v5 + Deep α–β' },
+                    { id: 'strong', label: 'Strong', sub: `DanZero-v${modelMajor} + α–β` },
+                    { id: 'master', label: 'Master', sub: `v${modelMajor} + Deep α–β` },
                   ] as const
                 ).map((d) => (
                   <button

@@ -41,15 +41,68 @@ export const EXPLAINER_VIDEO_URL = IS_STATIC_DEMO
   ? '../../media/guandan-solver/GuanDan_AI_3Blue1Brown_Episode.mp4'
   : '/api/explainer-video';
 
+export interface ClientModelBenchmark {
+  gamesPlayed: number;
+  winRateVsGreedy: number;
+  gamesVsGreedy?: number;
+  avgLevelGainVsGreedy?: number;
+  winRateVsHeuristic: number;
+  avgLevelGainVsHeuristic: number;
+  doubleWinRateVsHeuristic: number;
+  winRateVsV3?: number;
+  avgLevelGainVsV3?: number;
+  winRateVsV4?: number;
+  avgLevelGainVsV4?: number;
+  gamesVsV4?: number;
+  winRateVsV5?: number;
+  avgLevelGainVsV5?: number;
+  gamesVsV5?: number;
+  winRateVsV5Master?: number;
+  avgLevelGainVsV5Master?: number;
+  gamesVsV5Master?: number;
+  eloGainVsV5Master?: number;
+  winRateVsMaster?: number;
+  avgLevelGainVsMaster?: number;
+  gamesVsMaster?: number;
+  eloGainVsMaster?: number;
+  auditGames?: number;
+  auditBlunders?: number;
+  avgComputeMs?: number;
+}
+
+export interface ClientModelInfo {
+  version: string;
+  architecture: string;
+  inputDim: number;
+  hiddenDim: number;
+  trainedEpisodes: number;
+  trainingSamples: number;
+  trainedAt: string;
+  benchmark: ClientModelBenchmark;
+  trainingHistory: {
+    episode: number;
+    valueLoss: number;
+    outcomeLoss: number;
+    winRateVsHeuristic: number;
+    avgLevelGainVsHeuristic: number;
+  }[];
+}
+
+const BUILD_ID = typeof __BUILD_ID__ !== 'undefined' ? __BUILD_ID__ : Date.now().toString(36);
+
 let weightsPromise: Promise<void> | null = null;
 let weightsLoaded = false;
+let cachedModelInfo: ClientModelInfo | null = null;
+let modelInfoPromise: Promise<ClientModelInfo | null> | null = null;
 
 export function ensureLocalModelReady(): Promise<void> {
   if (weightsLoaded) return Promise.resolve();
   if (!weightsPromise) {
-    weightsPromise = fetch('./weights.json')
+    weightsPromise = fetch(`./weights.json?v=${encodeURIComponent(BUILD_ID)}`, {
+      cache: 'no-cache',
+    })
       .then((res) => {
-        if (!res.ok) throw new Error(`Failed to load DanZero-v5 weights (${res.status})`);
+        if (!res.ok) throw new Error(`Failed to load DanZero model weights (${res.status})`);
         return res.json();
       })
       .then((data: ModelWeightsFile) => {
@@ -60,10 +113,10 @@ export function ensureLocalModelReady(): Promise<void> {
   return weightsPromise;
 }
 
-export async function getLocalModelInfo() {
+export async function getLocalModelInfo(): Promise<ClientModelInfo> {
   await ensureLocalModelReady();
   const m = getNeuralNet().meta;
-  return {
+  const info: ClientModelInfo = {
     version: m.version,
     architecture: m.architecture,
     inputDim: m.inputDim,
@@ -71,9 +124,78 @@ export async function getLocalModelInfo() {
     trainedEpisodes: m.trainedEpisodes,
     trainingSamples: m.trainingSamples,
     trainedAt: m.trainedAt,
-    benchmark: m.benchmark,
+    benchmark: m.benchmark as ClientModelBenchmark,
     trainingHistory: m.trainingHistory,
   };
+  cachedModelInfo = info;
+  return info;
+}
+
+export function getCachedModelInfo(): ClientModelInfo | null {
+  return cachedModelInfo;
+}
+
+export function fetchClientModelInfo(): Promise<ClientModelInfo | null> {
+  if (cachedModelInfo) return Promise.resolve(cachedModelInfo);
+  if (!modelInfoPromise) {
+    modelInfoPromise = (
+      IS_STATIC_DEMO
+        ? getLocalModelInfo()
+        : fetch('/api/model-info', { cache: 'no-cache' }).then((r) =>
+            r.ok ? (r.json() as Promise<ClientModelInfo>) : null
+          )
+    )
+      .then((data) => {
+        if (data) cachedModelInfo = data;
+        return data;
+      })
+      .catch(() => {
+        modelInfoPromise = null;
+        return null;
+      });
+  }
+  return modelInfoPromise;
+}
+
+export function getModelMajorVersion(
+  info: Pick<ClientModelInfo, 'version' | 'architecture'> | null,
+  fallbackArchitecture?: string
+): number {
+  if (info?.version) {
+    const major = Number.parseInt(info.version.split('.')[0], 10);
+    if (Number.isFinite(major) && major > 0) return major;
+  }
+  const arch = info?.architecture || fallbackArchitecture || '';
+  const match = arch.match(/DanZero-v(\d+)/i);
+  if (match) return Number.parseInt(match[1], 10);
+  return 6;
+}
+
+export function getModelDisplayName(
+  info: Pick<ClientModelInfo, 'version' | 'architecture'> | null,
+  fallbackArchitecture?: string
+): string {
+  return `DanZero-v${getModelMajorVersion(info, fallbackArchitecture)}`;
+}
+
+export function getModelVersionBadge(
+  info: Pick<ClientModelInfo, 'version' | 'architecture'> | null,
+  fallbackArchitecture?: string
+): string {
+  if (info?.version) {
+    return info.version.startsWith('v') ? info.version : `v${info.version}`;
+  }
+  return `v${getModelMajorVersion(info, fallbackArchitecture)}`;
+}
+
+export function getShortArchTag(
+  info: Pick<ClientModelInfo, 'architecture'> | null,
+  fallbackArchitecture?: string
+): string {
+  const arch = (info?.architecture || fallbackArchitecture || '').toLowerCase();
+  if (arch.includes('attn') || arch.includes('attention')) return 'AttnResNet';
+  if (arch.includes('context') || arch.includes('ctx')) return 'CtxResNet';
+  return 'ResNet';
 }
 
 export async function solvePositionLocal(input: {
@@ -206,7 +328,7 @@ export class LocalBrowserRoom {
         id: `sys_${Date.now()}`,
         sender: 'Browser Engine',
         seat: null,
-        text: 'Running 100% client-side with PyTorch-trained DanZero-v5 (192D Cross-Action Context ResNet) + Bayesian Beliefs & Exact PIMC Alpha-Beta Endgame Solver.',
+        text: 'Running 100% client-side with PyTorch-trained DanZero Deep RL + Bayesian Beliefs & Exact PIMC Alpha-Beta Endgame Solver.',
         timestamp: Date.now(),
       },
     ];
@@ -219,6 +341,16 @@ export class LocalBrowserRoom {
     this.listener = fn;
     ensureLocalModelReady()
       .then(() => {
+        const m = getNeuralNet().meta;
+        const name = getModelDisplayName(m);
+        const ver = getModelVersionBadge(m);
+        const archTag = getShortArchTag(m);
+        if (this.chat.length > 0 && this.chat[0].sender === 'Browser Engine') {
+          this.chat[0] = {
+            ...this.chat[0],
+            text: `Running 100% client-side with PyTorch-trained ${name} ${ver} (${m.inputDim}D ${archTag}) + Bayesian Beliefs & Exact PIMC Alpha-Beta Endgame Solver.`,
+          };
+        }
         this.emitState();
         this.scheduleBotIfNeeded();
       })

@@ -41,7 +41,22 @@ import {
 import { BOMB_TIER, canBeat, classifyCards } from '@shared/combinations';
 import { computeUnseenSummary } from '@shared/ml/solver';
 import { PlayingCard } from './PlayingCard';
-import { IS_STATIC_DEMO, solvePositionLocal, solveTributeLocal } from '../lib/staticEngine';
+import {
+  ClientModelInfo,
+  fetchClientModelInfo,
+  getCachedModelInfo,
+  getModelDisplayName,
+  getModelVersionBadge,
+  getShortArchTag,
+  IS_STATIC_DEMO,
+  solvePositionLocal,
+  solveTributeLocal,
+} from '../lib/staticEngine';
+import {
+  CoachMetricsTooltip,
+  ModelVersionPill,
+  PostMoveRestructurePreview,
+} from './CoachUiParts';
 
 interface StrategyCalculatorProps {
   importedContext?: {
@@ -197,6 +212,17 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
   const [result, setResult] = useState<SolverResponse | null>(null);
   const [tributeResult, setTributeResult] = useState<TributeReturnRecommendation[] | null>(null);
   const [selectedMoveIdx, setSelectedMoveIdx] = useState<number>(0);
+  const [modelInfo, setModelInfo] = useState<ClientModelInfo | null>(() => getCachedModelInfo());
+
+  React.useEffect(() => {
+    let active = true;
+    fetchClientModelInfo().then((info) => {
+      if (active && info) setModelInfo(info);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Sync if user clicked "Analyze" from an active table
   React.useEffect(() => {
@@ -473,6 +499,15 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
 
   const activeEval = result?.topMoves[selectedMoveIdx] ?? result?.recommended ?? null;
   const activeMoveCardIds = new Set(activeEval?.combo?.cards.map((c) => c.id) ?? []);
+  const liveModelName = getModelDisplayName(modelInfo, result?.modelInfo.architecture);
+  const liveVersionBadge = getModelVersionBadge(modelInfo, result?.modelInfo.architecture);
+  const liveArchTag = getShortArchTag(modelInfo, result?.modelInfo.architecture);
+  const liveInputDim =
+    modelInfo?.inputDim ??
+    (() => {
+      const m = result?.modelInfo.architecture?.match(/\((\d+)\s*->/);
+      return m ? Number(m[1]) : 192;
+    })();
 
   const verdictBadge = (verdict: string) => {
     switch (verdict) {
@@ -494,9 +529,16 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
       {/* Header Banner */}
       <div className="rounded-2xl border gold-border bg-jade-900/70 backdrop-blur-md p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-widest text-cyan-300">
-            <Brain className="w-4 h-4" />
-            DanZero-v5 192D Cross-Action Context ResNet + Bayesian Beliefs &amp; Exact PIMC &alpha;&ndash;&beta; Endgame Solver
+          <div className="flex flex-wrap items-center gap-2 text-xs font-bold uppercase tracking-widest text-cyan-300">
+            <Brain className="w-4 h-4 shrink-0" />
+            <span>
+              {liveModelName} {liveInputDim}D {liveArchTag} + Bayesian Beliefs &amp; Exact PIMC
+              &alpha;&ndash;&beta; Endgame Solver
+            </span>
+            <ModelVersionPill
+              modelInfo={modelInfo}
+              fallbackArchitecture={result?.modelInfo.architecture}
+            />
           </div>
           <h1 className="font-display text-2xl font-bold text-amber-100 mt-0.5">
             Guan Dan ML Strategy Calculator
@@ -977,7 +1019,8 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
             {loading ? (
               <>
                 <RotateCcw className="w-4 h-4 animate-spin" />
-                Running DanZero-v5 Set-Context Network, Bayesian Beliefs &amp; Exact PIMC &alpha;&ndash;&beta; Endgame Solver...
+                Running {liveModelName} ({liveVersionBadge}) Network, Bayesian Beliefs &amp; Exact
+                PIMC &alpha;&ndash;&beta; Endgame Solver...
               </>
             ) : (
               <>
@@ -1040,23 +1083,32 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
               {activeEval && (
                 <div className="rounded-2xl border border-amber-400/50 bg-gradient-to-br from-jade-900/95 to-jade-950/95 p-5 shadow-2xl space-y-4">
                   <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="text-[11px] font-bold uppercase tracking-widest text-amber-300 flex items-center gap-1.5">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        {selectedMoveIdx === 0
-                          ? 'Optimal ML Strategy'
-                          : `Candidate #${selectedMoveIdx + 1}`}
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold uppercase tracking-widest text-amber-300 flex flex-wrap items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {selectedMoveIdx === 0
+                            ? 'Optimal ML Strategy'
+                            : `Candidate #${selectedMoveIdx + 1}`}
+                        </span>
+                        <ModelVersionPill
+                          modelInfo={modelInfo}
+                          fallbackArchitecture={result.modelInfo.architecture}
+                        />
                       </div>
                       <h2 className="text-xl font-bold text-white mt-0.5">
                         {activeEval.combo ? activeEval.combo.label : 'PASS'}
                       </h2>
                     </div>
 
-                    <div className="text-right">
-                      <div className="text-2xl font-mono font-extrabold text-emerald-300">
+                    <div className="text-right shrink-0 flex flex-col items-end gap-1">
+                      <div className="text-2xl font-mono font-extrabold text-emerald-300 leading-none">
                         {(activeEval.rolloutWinProb * 100).toFixed(1)}%
                       </div>
-                      <div className="text-[11px] text-stone-400">Team Win Prob</div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] text-stone-400">Team Win Prob</span>
+                        <CoachMetricsTooltip teamLabel="N/S" align="right" compact />
+                      </div>
                     </div>
                   </div>
 
@@ -1109,6 +1161,15 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
                     </div>
                   </div>
 
+                  {activeEval.combo !== null && (
+                    <PostMoveRestructurePreview
+                      before={result.handPartition}
+                      after={activeEval.postMovePartition}
+                      playedCombo={activeEval.combo}
+                      variant="detailed"
+                    />
+                  )}
+
                   <div className="space-y-1.5">
                     <div className="flex justify-between text-[11px] text-stone-300">
                       <span>Pagat Outcome Split</span>
@@ -1151,7 +1212,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
                     <span>
                       {result.modelInfo.rolloutsRun > 0
                         ? `α–β (${result.modelInfo.rolloutsRun})`
-                        : '192D Net'}{' '}
+                        : `${liveInputDim}D Net`}{' '}
                       · {result.modelInfo.computeMs}ms
                     </span>
                   </div>
@@ -1160,8 +1221,11 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
 
               {/* Ranked Candidate Moves */}
               <div className="rounded-2xl border gold-border bg-jade-900/65 p-4 space-y-2.5">
-                <div className="text-xs font-bold uppercase tracking-wider text-amber-200">
-                  Top Ranked Moves (click to inspect)
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-bold uppercase tracking-wider text-amber-200">
+                    Top Ranked Moves (click to inspect)
+                  </div>
+                  <CoachMetricsTooltip teamLabel="N/S" align="right" compact />
                 </div>
                 <div className="space-y-1.5">
                   {result.topMoves.map((m, idx) => (
@@ -1169,33 +1233,43 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
                       key={idx}
                       onClick={() => setSelectedMoveIdx(idx)}
                       className={[
-                        'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-left transition text-xs',
+                        'w-full px-3 py-2 rounded-xl border text-left transition text-xs',
                         selectedMoveIdx === idx
                           ? 'border-amber-400 bg-amber-400/15 text-white'
                           : 'border-white/10 bg-jade-950/60 text-stone-300 hover:bg-white/5',
                       ].join(' ')}
                     >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-mono text-[11px] font-bold text-amber-300 w-5">
-                          #{idx + 1}
-                        </span>
-                        <span className="font-semibold truncate">
-                          {m.combo ? m.combo.label : 'PASS'}
-                        </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-mono text-[11px] font-bold text-amber-300 w-5 shrink-0">
+                            #{idx + 1}
+                          </span>
+                          <span className="font-semibold truncate">
+                            {m.combo ? m.combo.label : 'PASS'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2.5 font-mono shrink-0">
+                          <span className="text-emerald-300">
+                            {(m.rolloutWinProb * 100).toFixed(0)}% W
+                          </span>
+                          <span
+                            className={
+                              m.expectedLevelGain >= 0 ? 'text-amber-300 font-bold' : 'text-rose-300'
+                            }
+                          >
+                            {m.expectedLevelGain >= 0 ? '+' : ''}
+                            {m.expectedLevelGain.toFixed(2)} lv
+                          </span>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-3 font-mono shrink-0">
-                        <span className="text-emerald-300">
-                          {(m.rolloutWinProb * 100).toFixed(0)}%
-                        </span>
-                        <span
-                          className={
-                            m.expectedLevelGain >= 0 ? 'text-amber-300 font-bold' : 'text-rose-300'
-                          }
-                        >
-                          {m.expectedLevelGain >= 0 ? '+' : ''}
-                          {m.expectedLevelGain.toFixed(2)}
-                        </span>
-                      </div>
+                      {m.combo !== null && (
+                        <PostMoveRestructurePreview
+                          before={result.handPartition}
+                          after={m.postMovePartition}
+                          playedCombo={m.combo}
+                          variant="compact"
+                        />
+                      )}
                     </button>
                   ))}
                 </div>
@@ -1285,7 +1359,7 @@ export const StrategyCalculator: React.FC<StrategyCalculatorProps> = ({
               <Brain className="w-10 h-10 text-amber-400/70 mx-auto" />
               <h3 className="text-base font-bold text-amber-100">Ready to Analyze Your Hand</h3>
               <p className="text-xs text-stone-300/80 max-w-sm mx-auto">
-                Click a <strong className="text-amber-300">Pagat Puzzle</strong> above, build your own hand, or select cards in <strong className="text-cyan-300">Test My Play</strong> mode to grade your decision directly against our DanZero-v5 PyTorch RL engine.
+                Click a <strong className="text-amber-300">Pagat Puzzle</strong> above, build your own hand, or select cards in <strong className="text-cyan-300">Test My Play</strong> mode to grade your decision directly against our {liveModelName} PyTorch RL engine.
               </p>
             </div>
           )}

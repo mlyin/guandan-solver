@@ -6,6 +6,9 @@ export default defineConfig({
   base: process.env.VITE_STATIC_DEMO === 'true' ? './' : '/',
   root: path.resolve(__dirname),
   plugins: [react()],
+  define: {
+    __BUILD_ID__: JSON.stringify(Date.now().toString(36)),
+  },
   resolve: {
     alias: {
       '@shared': path.resolve(__dirname, '../shared'),

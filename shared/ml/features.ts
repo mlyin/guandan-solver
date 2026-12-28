@@ -19,7 +19,8 @@ import {
 } from '../rules.js';
 import { partitionHand } from '../partition.js';
 
-export const FEATURE_DIM = 192;
+export const FEATURE_DIM = 224;
+export const ORACLE_DIM = 120;
 
 const ORDINARY_TYPES: ComboType[] = [
   'SINGLE',
@@ -53,7 +54,7 @@ export interface PassBeliefs {
   passedPairRank: [number, number, number, number];
   /** True if seat currently has 2 cards and passed an opponent's non-bomb single while at 2 cards */
   likelyPair2: [boolean, boolean, boolean, boolean];
-  /** Extended DanZero-v5 history signals */
+  /** Extended DanZero-v5 & v6 history signals */
   bombsPlayed: [number, number, number, number];
   totalBombsPlayed: number;
   noBombSignal: [number, number, number, number];
@@ -64,6 +65,23 @@ export interface PassBeliefs {
   seizedLeadRecent: [boolean, boolean, boolean, boolean];
   weakEarlyPass: [boolean, boolean, boolean, boolean];
   latestTrickNumber: number;
+  nonPartnerPasses: [number, number, number, number];
+  playCount: [number, number, number, number];
+}
+
+export interface WorldStateContext {
+  evalSeat: Seat;
+  hands: readonly [Card[], Card[], Card[], Card[]];
+  level: LevelRank;
+  currentTurn: Seat;
+  lastCombo: Combo | null;
+  lastComboSeat: Seat | null;
+  /** Optional total played cards count; inferred as max(0, 108 - sum(hand lengths)) when omitted */
+  playedCardsCount?: number;
+  finishOrder: readonly Seat[];
+  rules?: RulesConfig;
+  /** Optional precomputed partitions indexed by absolute seat 0..3 */
+  partitions?: readonly (HandPartition | null | undefined)[];
 }
 
 export interface FeatureContext {
@@ -186,6 +204,36 @@ function computeSuitSFStats(
   return { maxSuitCount, nearSF4, exactSF5 };
 }
 
+function passedRankForType(beliefs: PassBeliefs, seat: Seat, comboType: ComboType): number {
+  if (comboType === 'SINGLE') return beliefs.passedSingleRank[seat];
+  if (comboType === 'PAIR') return beliefs.passedPairRank[seat];
+  if (comboType === 'TRIPLE') return beliefs.passedTripleRank[seat];
+  if (comboType === 'FULL_HOUSE') return beliefs.passedFullHouseRank[seat];
+  if (comboType === 'STRAIGHT') return beliefs.passedStraightRank[seat];
+  return 16;
+}
+
+function countBossGroups(
+  part: HandPartition,
+  higherUnseenSum: Int32Array,
+  higherPairPoss: Uint8Array
+): number {
+  let boss = 0;
+  for (let i = 0; i < part.groups.length; i++) {
+    const g = part.groups[i];
+    if (g.bombTier > 0) {
+      boss++;
+    } else if (g.type === 'SINGLE') {
+      if (higherUnseenSum[g.primaryRank] === 0) boss++;
+    } else if (g.type === 'PAIR') {
+      if (higherPairPoss[g.primaryRank] === 0) boss++;
+    } else if (g.primaryRank === 14) {
+      boss++;
+    }
+  }
+  return boss;
+}
+
 /**
  * Extract per-seat pass-history & action-history belief signals from play history.
  * Defaults cleanly to neutral values when history is omitted or empty.
@@ -205,6 +253,8 @@ export function extractPassBeliefs(
   const lastOrdTypeIdx: [number, number, number, number] = [-1, -1, -1, -1];
   const seizedLeadRecent: [boolean, boolean, boolean, boolean] = [false, false, false, false];
   const weakEarlyPass: [boolean, boolean, boolean, boolean] = [false, false, false, false];
+  const nonPartnerPasses: [number, number, number, number] = [0, 0, 0, 0];
+  const playCount: [number, number, number, number] = [0, 0, 0, 0];
   let totalBombsPlayed = 0;
   let latestTrickNumber = 0;
 
@@ -223,6 +273,8 @@ export function extractPassBeliefs(
       seizedLeadRecent,
       weakEarlyPass,
       latestTrickNumber,
+      nonPartnerPasses,
+      playCount,
     };
   }
 
@@ -247,6 +299,7 @@ export function extractPassBeliefs(
 
     if (rec.combo !== null) {
       const c = rec.combo;
+      playCount[rec.seat]++;
       if (c.bombTier > 0) {
         bombsPlayed[rec.seat]++;
         totalBombsPlayed++;
@@ -272,6 +325,7 @@ export function extractPassBeliefs(
     } else if (activeCombo !== null && activeSeat !== null) {
       const yieldedToPartner = (rec.seat % 2) === (activeSeat % 2);
       if (!yieldedToPartner) {
+        nonPartnerPasses[rec.seat]++;
         if (activeCombo.bombTier > 0) {
           if (
             activeCombo.bombTier === 1 &&
@@ -344,13 +398,17 @@ export function extractPassBeliefs(
     seizedLeadRecent,
     weakEarlyPass,
     latestTrickNumber,
+    nonPartnerPasses,
+    playCount,
   };
 }
 
 /**
- * Compute the 192-dimensional state-action feature vector (DanZero-v5).
+ * Compute the 224-dimensional state-action feature vector (DanZero-v6).
  * Dimensions [0..127] remain 100% bit-identical to DanZero-v3/v4.
- * Dimensions [128..191] add Block J (combo inventory, suit/SF synergy, per-seat history, Jie Feng & race).
+ * Dimensions [128..191] remain 100% bit-identical to DanZero-v5 (Block J).
+ * Dimensions [192..223] add Block K (control-card retention, post-move regrouping quality,
+ * partner void/tempo signals, and 2v2 trick-count race differentials).
  * Kept 1:1 identical with `ml/features.py` so PyTorch-trained weights
  * produce exact matching scores in TypeScript/Browser.
  */
@@ -437,6 +495,11 @@ export function extractStateActionFeatures(
   let after: HandPartition;
   let remHand: Card[];
   let actionOrdIdx = -1;
+  let wildsUsed = 0;
+  let usedRJ = 0;
+  let usedBJ = 0;
+  let usedLv = 0;
+  let usedA = 0;
 
   if (action === null) {
     f[56] = 1; // isPass
@@ -450,7 +513,6 @@ export function extractStateActionFeatures(
     f[66] = action.primaryRank / 16.0;
     f[67] = action.cards.length / 10.0;
 
-    let wildsUsed = 0;
     let usesHighControl = 0;
     let breaksBomb = 0;
     const ac = action.cards;
@@ -459,6 +521,10 @@ export function extractStateActionFeatures(
       const c = ac[i];
       if (isWildCard(c, level)) wildsUsed++;
       const lv = levelOrderValue(c.rank, level);
+      if (lv === 16) usedRJ++;
+      else if (lv === 15) usedBJ++;
+      else if (lv === 14) usedLv++;
+      else if (lv === 13) usedA++;
       if (lv >= 14) usesHighControl = 1;
       if (action.bombTier === 0 && !isWildCard(c, level) && myCounts[lv - 2] >= 4) {
         breaksBomb = 1;
@@ -792,5 +858,200 @@ export function extractStateActionFeatures(
       ? 1
       : 0;
 
+  // --- Block K (192..223): DanZero-v6 Control-Card Retention, Regrouping Quality, Partner Void/Tempo & 2v2 Race ---
+  const higherUnseenSum = new Int32Array(17);
+  const higherPairPoss = new Uint8Array(17);
+  let hAcc = 0;
+  let hPair = 0;
+  for (let lv = 16; lv >= 2; lv--) {
+    higherUnseenSum[lv] = hAcc;
+    higherPairPoss[lv] = hPair;
+    const u = unseenCounts[lv - 2];
+    hAcc += u;
+    if (u >= 2) hPair = 1;
+  }
+
+  const beforeBoss = countBossGroups(before, higherUnseenSum, higherPairPoss);
+  const afterBoss = isPass ? beforeBoss : countBossGroups(after, higherUnseenSum, higherPairPoss);
+
+  f[192] = (myCounts[14] - usedRJ) / 2.0;
+  f[193] = (myCounts[13] - usedBJ) / 2.0;
+  f[194] = (myCounts[12] - usedLv) / 8.0;
+  f[195] = (wildsInHand - wildsUsed) / 2.0;
+  f[196] = (myCounts[11] - usedA) / 8.0;
+  f[197] = Math.min(afterBoss, 6) / 6.0;
+  const bossDelta = (afterBoss - beforeBoss) / 3.0;
+  f[198] = bossDelta > 1.0 ? 1.0 : bossDelta < -1.0 ? -1.0 : bossDelta;
+  if (after.turns === 0) {
+    f[199] = 1.0;
+  } else {
+    const bossRatio = afterBoss / after.turns;
+    f[199] = (bossRatio > 2.0 ? 2.0 : bossRatio) / 2.0;
+  }
+  f[200] =
+    !isPass && action.bombTier === 0 && f[73] > 0.5 && minOpp >= 8 && after.turns >= 4 ? 1 : 0;
+
+  const newLowSingles = after.singlesCount - before.singlesCount;
+  f[201] = newLowSingles > 0 ? newLowSingles / 4.0 : 0.0;
+  const pairsDelta = (afterShape.ordCounts[1] - beforeShape.ordCounts[1]) / 3.0;
+  f[202] = pairsDelta > 1.0 ? 1.0 : pairsDelta < -1.0 ? -1.0 : pairsDelta;
+  const fhDelta = (afterShape.ordCounts[3] - beforeShape.ordCounts[3]) / 2.0;
+  f[203] = fhDelta > 1.0 ? 1.0 : fhDelta < -1.0 ? -1.0 : fhDelta;
+  f[204] =
+    (afterShape.ordCounts[1] +
+      afterShape.ordCounts[2] +
+      afterShape.ordCounts[3] +
+      afterShape.ordCounts[4] +
+      afterShape.ordCounts[5] +
+      afterShape.ordCounts[6]) /
+    8.0;
+  f[205] =
+    !isPass && !exactGroupMatch && action.bombTier === 0 && after.turns >= before.turns ? 1 : 0;
+  f[206] = !isPass && afterBomb.bombPower > beforeBomb.bombPower + 1e-4 ? 1 : 0;
+  if (!isPass && wildsUsed > 0) {
+    if (action.bombTier >= 3) f[207] = 1.0;
+    else if (action.bombTier >= 1) f[207] = 0.75;
+    else if (action.cards.length >= 5) f[207] = 0.5;
+    else f[207] = -0.5;
+  }
+  const remCnt = remHand.length;
+  if (remCnt === 0) {
+    f[208] = 1.0;
+  } else {
+    const cpt = remCnt / (after.turns > 1 ? after.turns : 1);
+    f[208] = (cpt > 6.0 ? 6.0 : cpt) / 6.0;
+  }
+  f[209] = after.turns > 0 ? after.singlesCount / after.turns : 0.0;
+
+  f[210] = beliefs.passedPairRank[pSeat] / 16.0;
+  const pFiveMin = Math.min(beliefs.passedFullHouseRank[pSeat], beliefs.passedStraightRank[pSeat]);
+  f[211] = pFiveMin / 16.0;
+  if (!isPass && action.bombTier === 0) {
+    const aLenK = action.cards.length;
+    const aPrK = action.primaryRank;
+    const rPt = passedRankForType(beliefs, rightOpp, action.type);
+    const lPt = passedRankForType(beliefs, leftOpp, action.type);
+    const pPt = passedRankForType(beliefs, pSeat, action.type);
+    if (isLeading) {
+      if (rightCnt > 0 && (rightCnt < aLenK || (rPt < 16 && rPt <= aPrK))) {
+        f[212] = 1.0;
+      }
+      if (partnerCnt > 0 && partnerCnt <= 10 && partnerCnt >= aLenK && aPrK <= 10 && pPt > aPrK) {
+        f[213] = 1.0;
+      }
+    }
+    if (rightCnt > 0 || leftCnt > 0) {
+      const rWeak = rightCnt === 0 || rightCnt < aLenK || (rPt < 16 && rPt <= aPrK);
+      const lWeak = leftCnt === 0 || leftCnt < aLenK || (lPt < 16 && lPt <= aPrK);
+      if (rWeak && lWeak) {
+        f[216] = 1.0;
+      }
+    }
+  }
+  f[214] = Math.min(beliefs.nonPartnerPasses[pSeat], 6) / 6.0;
+  f[215] = Math.min(beliefs.playCount[pSeat], 10) / 10.0;
+  f[217] =
+    isPass &&
+    lastByPartner &&
+    lastCombo !== null &&
+    (lastCombo.primaryRank >= 12 || (partnerCnt > 0 && partnerCnt <= 7))
+      ? 1
+      : 0;
+
+  f[218] = (myCnt - partnerCnt) / 27.0;
+  const myTeamMin = partnerCnt === 0 ? 0 : remCnt < partnerCnt ? remCnt : partnerCnt;
+  const oppTeamMin =
+    rightCnt === 0 || leftCnt === 0 ? 0 : rightCnt < leftCnt ? rightCnt : leftCnt;
+  f[219] = (oppTeamMin - myTeamMin) / 27.0;
+  f[220] = (rightCnt + leftCnt - (remCnt + partnerCnt)) / 54.0;
+  const pTurnDiff = (after.turns - partnerCnt / 3.0) / 8.0;
+  f[221] = pTurnDiff > 1.5 ? 1.5 : pTurnDiff < -1.5 ? -1.5 : pTurnDiff;
+  if (rightCnt > 0) {
+    const rp = (6.0 - rightCnt) / 5.0;
+    f[222] = rp > 1.0 ? 1.0 : rp < 0.0 ? 0.0 : rp;
+  }
+  if (leftCnt > 0) {
+    const lp = (6.0 - leftCnt) / 5.0;
+    f[223] = lp > 1.0 ? 1.0 : lp < 0.0 ? 0.0 : lp;
+  }
+
   return f;
+}
+
+/**
+ * 120-dimensional determinized 4-hand world state encoding (1:1 parity with `extract_oracle_state_features`
+ * in `ml/features.py`). Used inside PIMC alpha-beta search ONLY on belief-sampled determinized worlds
+ * (never fed true hidden hands at test time).
+ * Accepts an optional `out` scratch Float32Array (>= 120) for zero-allocation leaf evaluation.
+ */
+export function extractWorldStateFeatures(
+  ctx: WorldStateContext,
+  out?: Float32Array
+): Float32Array {
+  const o = out ?? new Float32Array(ORACLE_DIM);
+  if (out) o.fill(0, 0, ORACLE_DIM);
+  const rules = ctx.rules ?? PAGAT_MAIN_RULES;
+  const { evalSeat, hands, level, currentTurn, lastCombo, lastComboSeat, finishOrder, partitions } =
+    ctx;
+  const evalTeam = evalSeat % 2;
+  let liveCards = 0;
+
+  for (let k = 0; k < 4; k++) {
+    const s = ((evalSeat + k) % 4) as Seat;
+    const base = k * 24;
+    const h = hands[s];
+    const hLen = h.length;
+    liveCards += hLen;
+    if (hLen > 0) {
+      let wilds = 0;
+      for (let i = 0; i < hLen; i++) {
+        const c = h[i];
+        const lv = levelOrderValue(c.rank, level);
+        o[base + (lv - 2)] += 0.125;
+        if (isWildCard(c, level)) wilds++;
+      }
+      const p = partitions?.[s] ?? partitionHand(h, level, rules, true);
+      const bs = computePartitionBombStats(p);
+      o[base + 15] = hLen / 27.0;
+      o[base + 16] = 0.0;
+      o[base + 17] = wilds / 2.0;
+      o[base + 18] = p.turns / 15.0;
+      o[base + 19] = p.bombs / 4.0;
+      o[base + 20] = bs.bombPower / 8.0;
+      o[base + 21] = bs.maxBombTier / 9.0;
+      o[base + 22] = p.controlCount / 8.0;
+      o[base + 23] = p.strength;
+    } else {
+      o[base + 16] = 1.0;
+      o[base + 23] = 1.0;
+    }
+  }
+
+  const playedCardsCount = ctx.playedCardsCount ?? Math.max(0, 108 - liveCards);
+  const relTurn = (currentTurn - evalSeat + 4) % 4;
+  o[96 + relTurn] = 1.0;
+
+  if (lastCombo === null || lastComboSeat === null) {
+    o[100] = 1.0;
+  } else {
+    const relLast = (lastComboSeat - evalSeat + 4) % 4;
+    o[101 + relLast] = 1.0;
+    const ti = ORDINARY_TYPES.indexOf(lastCombo.type);
+    if (ti >= 0) o[105 + ti] = 1.0;
+    o[112] = lastCombo.bombTier > 0 ? 1.0 : 0.0;
+    o[113] = lastCombo.bombTier / 9.0;
+    o[114] = lastCombo.primaryRank / 16.0;
+  }
+
+  o[115] = (level - 2) / 12.0;
+  o[116] = playedCardsCount / 108.0;
+  if (finishOrder.length >= 1) {
+    if ((finishOrder[0] % 2) === evalTeam) o[117] = 1.0;
+    else o[118] = 1.0;
+  }
+  if (finishOrder.length >= 2) {
+    o[119] = (finishOrder[1] % 2) === evalTeam ? 1.0 : -1.0;
+  }
+
+  return o;
 }

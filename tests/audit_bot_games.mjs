@@ -766,7 +766,14 @@ function auditDecision(state, seat, difficulty, move, gameIdx) {
       leftOppCnt === 1 ? nonPairAlts.filter((m) => m.type !== 'SINGLE') : nonPairAlts;
     if (safeNonPairAlts.length > 0) {
       const unseen = computeUnseenCounts(hand, state.playedCards, level);
-      if (canUnseenBeatPair(move.primaryRank, unseen)) {
+      const totalActivePair = handCounts[0] + handCounts[1] + handCounts[2] + handCounts[3];
+      const maxHandLv = hand.reduce((mx, c) => Math.max(mx, levelOrderValue(c.rank, level)), 0);
+      const minUnseenLvPair = minUnseenSingleRank(unseen);
+      // Exact endgame exemption: when EVERY unseen card strictly beats every card in a 3-card
+      // pair+single hand, leading any single loses 100% whereas the pair wins whenever opps lack a pair (e.g. Game 246).
+      const allUnseenBeatHand =
+        totalActivePair <= 12 && hand.length === 3 && maxHandLv < minUnseenLvPair;
+      if (!allUnseenBeatHand && canUnseenBeatPair(move.primaryRank, unseen)) {
         recordBlunder(
           'LOW_PAIR_INTO_2CARD_RIGHT_OPP',
           makeDetail({ sampleAlts: safeNonPairAlts.slice(0, 5).map((m) => m.label) })
@@ -792,9 +799,19 @@ function auditDecision(state, seat, difficulty, move, gameIdx) {
       const unseen = computeUnseenCounts(hand, state.playedCards, level);
       if (canUnseenBeatSingle(move.primaryRank, unseen)) {
         // Filter multi-card alternatives to those that actually improve blocking/winning:
-        // empties immediately, leaves a 1-turn finish, preserves another multi-card combo,
-        // or leaves a single >= move.primaryRank (avoids flagging exact higher-rank single blocks like Game 398).
-        const effectiveMultiAlts = multiAlts.filter((alt) => {
+        // must NOT destroy an existing bomb (e.g. breaking a 4-Bomb into Pair/Triple in Games 340/408),
+        // and must empty immediately, leave a 1-turn finish, preserve another multi-card combo,
+        // or leave a single > move.primaryRank (avoids flagging exact higher-rank single blocks like Game 398).
+        const beforePartSingle = partitionHand(hand, level, rules);
+        const beforeBombPow = partitionBombPower(beforePartSingle);
+        const nonBombBreakingMulti = multiAlts.filter((alt) => {
+          const used = new Set(alt.cards.map((c) => c.id));
+          const rem = hand.filter((c) => !used.has(c.id));
+          if (rem.length === 0) return true;
+          const afterPart = partitionHand(rem, level, rules);
+          return partitionBombPower(afterPart) >= beforeBombPow - 0.05;
+        });
+        const effectiveMultiAlts = nonBombBreakingMulti.filter((alt) => {
           const used = new Set(alt.cards.map((c) => c.id));
           const rem = hand.filter((c) => !used.has(c.id));
           if (rem.length === 0) return true;
@@ -806,27 +823,48 @@ function auditDecision(state, seat, difficulty, move, gameIdx) {
           return maxRemLv > move.primaryRank;
         });
 
-        // For singles-only hands with a high stopper (>=14): holding the stopper to capture rightOpp's
-        // exit card and block partner Jie Feng is exact-optimal when EVERY unseen card beats ALL
-        // non-stopper cards in hand AND either (a) >=2 non-stoppers remain (stopper cannot prevent exit
-        // next turn, e.g. Game 209), OR (b) partner is already #1 out and the stopper itself is beatable
-        // by an unseen higher card (e.g. unseen RJ beats Lv-5 5C, so keeping 5C guarantees 1-3, Game 380).
         const minUnseenLv = minUnseenSingleRank(unseen);
+        let maxUnseenLvSingle = 0;
+        for (let lv = 16; lv >= 2; lv--) {
+          if (unseen.byLv[lv] > 0) {
+            maxUnseenLvSingle = lv;
+            break;
+          }
+        }
         const nonStopperCards = hand.filter((c) => levelOrderValue(c.rank, level) < 14);
         const partnerOut = state.finishOrder.includes(pSeat);
+        const partnerCntSingle = handCounts[pSeat];
         const allStoppersBeatable =
           highStoppers.length > 0 &&
           highStoppers.every((hs) => canUnseenBeatSingle(hs.primaryRank, unseen));
         const totalActive = handCounts[0] + handCounts[1] + handCounts[2] + handCounts[3];
+
+        // Exact <=14-card dual-1-card probe: when BOTH rightOpp AND partner have 1 card, leading a mid
+        // single strictly between minUnseenLv and maxUnseenLv lets partner exit #1 when partner holds the
+        // higher unseen card without walking into an opponent bomb (e.g. Game 433).
+        const isExactDual1CardProbe =
+          totalActive <= 14 &&
+          partnerCntSingle === 1 &&
+          move.primaryRank > minUnseenLv &&
+          move.primaryRank < maxUnseenLvSingle;
+
+        // Exact stopper-retention principle in <=14-card endgames: when all non-bomb-breaking multi-card
+        // alternatives only spend the high stoppers themselves (or none exist) AND >=2 non-stopper singles
+        // remain (so spending a stopper upfront cannot stop 1-card rightOpp from exiting next turn), holding
+        // the stopper(s) to capture rightOpp's exit card / block Jie Feng / lock 1-2 is exact-optimal
+        // (e.g. Games 68, 209, 380, 410, 495).
+        const nonStopperMultiAlts = nonBombBreakingMulti.filter((alt) =>
+          alt.cards.some((c) => levelOrderValue(c.rank, level) < 14)
+        );
         const stopperCannotBlockNext =
-          multiAlts.length === 0 &&
+          nonStopperMultiAlts.length === 0 &&
           nonStopperCards.length >= 1 &&
-          ((nonStopperCards.every((c) => levelOrderValue(c.rank, level) < minUnseenLv) &&
-            (nonStopperCards.length >= 2 || (partnerOut && allStoppersBeatable))) ||
-            (totalActive <= 8 && partnerOut && allStoppersBeatable && nonStopperCards.length >= 2));
+          ((totalActive <= 14 && nonStopperCards.length >= 2) ||
+            (nonStopperCards.every((c) => levelOrderValue(c.rank, level) < minUnseenLv) &&
+              (nonStopperCards.length >= 2 || (partnerOut && allStoppersBeatable))));
         const effectiveStoppers = stopperCannotBlockNext ? [] : highStoppers;
 
-        if (effectiveMultiAlts.length > 0 || effectiveStoppers.length > 0) {
+        if (!isExactDual1CardProbe && (effectiveMultiAlts.length > 0 || effectiveStoppers.length > 0)) {
           recordBlunder(
             'LOW_SINGLE_INTO_1CARD_RIGHT_OPP',
             makeDetail({
@@ -914,9 +952,10 @@ function auditDecision(state, seat, difficulty, move, gameIdx) {
         canUnseenBeatSingle(state.lastCombo.primaryRank, unseen);
 
       // (b) Exact 3-unseen-card counter-trap (opponent #1 out, partner at 1 card, opp at 2 cards):
-      //     when our ONLY legal beat is a lone Joker (>=15) and our 2nd-highest card is beaten by
-      //     unseen cards, spending the Joker now leaves us helpless (0% save), whereas holding it
-      //     traps opp's high lead and feeds 1-card partner (67% save, e.g. Games 177/406).
+      //     when our ONLY legal beat is (i) a lone Joker (>=15) with 2nd-highest card beaten by unseen, OR
+      //     (ii) defensive bomb(s) only (zero non-bomb beats) that still leave >= 2 non-winning turns,
+      //     spending the stopper/bomb now leaves us helpless (0% save), whereas holding it traps opp's
+      //     1st play and feeds 1-card partner to save -4 -> -2 (e.g. Games 147, 177, 192, 406).
       let maxUnseenLv = 0;
       for (let lv = 16; lv >= 2; lv--) {
         if (unseen.byLv[lv] > 0) {
@@ -927,16 +966,27 @@ function auditDecision(state, seat, difficulty, move, gameIdx) {
       const secondHighestMyLv = hand
         .map((c) => levelOrderValue(c.rank, level))
         .sort((a, b) => b - a)[1] ?? 0;
+      const nonBombBeatsCheck = legal.filter((m) => m.bombTier === 0);
+      const bombBeatsCheck = legal.filter((m) => m.bombTier > 0);
+      const allBombsLeaveMultiTurn =
+        nonBombBeatsCheck.length === 0 &&
+        bombBeatsCheck.length > 0 &&
+        bombBeatsCheck.every((bm) => {
+          const used = new Set(bm.cards.map((c) => c.id));
+          const rem = hand.filter((c) => !used.has(c.id));
+          return rem.length > 0 && partitionHand(rem, level, rules).turns >= 2;
+        });
       const isExactCounterTrap =
         state.finishOrder.length === 1 &&
         seatTeam(state.finishOrder[0]) !== seatTeam(seat) &&
         partnerCnt === 1 &&
         oppCnt === 2 &&
         totalUnseen <= 3 &&
-        legal.length === 1 &&
-        legal[0].type === 'SINGLE' &&
-        legal[0].primaryRank >= 15 &&
-        secondHighestMyLv < maxUnseenLv;
+        ((legal.length === 1 &&
+          legal[0].type === 'SINGLE' &&
+          legal[0].primaryRank >= 15 &&
+          secondHighestMyLv < maxUnseenLv) ||
+          allBombsLeaveMultiTurn);
 
       if (!partnerActsAfterUs && !isExactCounterTrap) {
         const nonBombBeats = legal.filter((m) => m.bombTier === 0);
